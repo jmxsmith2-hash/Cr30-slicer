@@ -3,7 +3,7 @@
 use crate::belt::BeltTransform;
 use crate::geom::{self, dist, EdgeGrid, Point, Shapes};
 use crate::infill;
-use crate::paths::{clip_above, order_nearest, ExtrusionPath, LayerPaths, Role, MIN_NOZZLE_Y};
+use crate::paths::{clip_above, merge_straight, order_nearest, ExtrusionPath, LayerPaths, Role, MIN_NOZZLE_Y};
 use crate::settings::{InfillPattern, ProcessSettings, SeamMode, Settings, SupportStyle, WallOrder};
 use crate::slice::LayerSlice;
 use crate::support::SupportLayer;
@@ -221,7 +221,7 @@ pub fn build_layer(ctx: &LayerCtx, i: usize) -> LayerPaths {
         out.paths.extend(order_nearest(rest, &mut pos));
     }
     // Nothing may print so low that the nozzle drags on the belt.
-    out.paths = clip_above(std::mem::take(&mut out.paths), MIN_NOZZLE_Y);
+    out.paths = merge_straight(clip_above(std::mem::take(&mut out.paths), MIN_NOZZLE_Y));
     out
 }
 

@@ -130,6 +130,92 @@ impl ExtrusionPath {
     }
 }
 
+/// Join runs of points that lie on one straight line with the same width
+/// (or a width that changes evenly), and the same overhang flag.
+///
+/// Variable-width walls are cut every ~0.1 mm so their width *can* change;
+/// where it does not, that leaves thousands of 0.1 mm moves at full speed,
+/// more than a Sonic Pad can feed the printer: the motors stutter and grind.
+pub fn merge_straight(paths: Vec<ExtrusionPath>) -> Vec<ExtrusionPath> {
+    const TOL: f64 = 0.005; // mm off the straight line
+    const WTOL: f64 = 0.003; // mm of width off an even taper
+    paths
+        .into_iter()
+        .map(|mut p| {
+            let n = p.points.len();
+            if n < 3 {
+                return p;
+            }
+            let flag = |j: usize| p.overhang.as_ref().and_then(|o| o.get(j).copied()).unwrap_or(false);
+            let width = |j: usize| p.widths.as_ref().map(|w| w[j]).unwrap_or(p.width);
+            let fits = |a: usize, b: usize, pts: &[Point]| -> bool {
+                // every point strictly between a and b (indices mod n) on the line a→b
+                let (pa, pb) = (pts[a], pts[b % n]);
+                let d = [pb[0] - pa[0], pb[1] - pa[1]];
+                let len = (d[0] * d[0] + d[1] * d[1]).sqrt();
+                if len < 1e-9 {
+                    return false;
+                }
+                let mut along_prev = 0.0;
+                for k in a + 1..b {
+                    let q = pts[k];
+                    let v = [q[0] - pa[0], q[1] - pa[1]];
+                    let along = (v[0] * d[0] + v[1] * d[1]) / len;
+                    let off = (v[0] * d[1] - v[1] * d[0]).abs() / len;
+                    if off > TOL || along < along_prev - 1e-9 || along > len + 1e-9 {
+                        return false;
+                    }
+                    along_prev = along;
+                    let t = along / len;
+                    let wi = width(a) + (width(b % n) - width(a)) * t;
+                    if (width(k) - wi).abs() > WTOL || flag(k - 1) != flag(a) || flag(k) != flag(a) {
+                        return false;
+                    }
+                }
+                true
+            };
+            let pts = p.points.clone();
+            let last = if p.closed { n } else { n - 1 }; // index of the end point (n means point 0 again)
+            let mut keep = vec![0usize];
+            let mut a = 0usize;
+            let mut i = 1usize;
+            while i < last {
+                // try to skip point i: does a → i+1 still fit?
+                if fits(a, i + 1, &pts) {
+                    i += 1;
+                    continue;
+                }
+                keep.push(i);
+                a = i;
+                i += 1;
+            }
+            if keep.len() == n {
+                return p;
+            }
+            let new_flags = p.overhang.as_ref().map(|_| keep.iter().map(|&j| flag(j)).collect::<Vec<bool>>());
+            let new_widths = p.widths.as_ref().map(|w| {
+                let mut v: Vec<f64> = keep.iter().map(|&j| w[j]).collect();
+                if !p.closed {
+                    v.push(w[n - 1]);
+                }
+                v
+            });
+            let mut new_pts: Vec<Point> = keep.iter().map(|&j| pts[j]).collect();
+            if !p.closed {
+                new_pts.push(pts[n - 1]);
+            }
+            // open paths: one flag per segment
+            p.overhang = new_flags.map(|mut f| {
+                f.truncate(if p.closed { new_pts.len() } else { new_pts.len() - 1 });
+                f
+            });
+            p.points = new_pts;
+            p.widths = new_widths;
+            p
+        })
+        .collect()
+}
+
 /// Lowest nozzle height above the belt (machine Y) that any extrusion may
 /// reach, mm. Below this the nozzle drags on the belt; the G-code self-check
 /// flags anything under 0.05.
@@ -263,6 +349,44 @@ pub struct LayerPaths {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn merge_straight_joins_only_what_is_straight_and_even() {
+        // 200 pieces of 0.11 mm along X, all the same width: one move.
+        let pts: Vec<Point> = (0..=200).map(|k| [k as f64 * 0.11, 1.0]).collect();
+        let p = ExtrusionPath::variable(Role::InnerWall, pts.clone(), vec![0.45; 201]);
+        let out = merge_straight(vec![p]);
+        assert_eq!(out[0].points, vec![[0.0, 1.0], [22.0, 1.0]]);
+        assert_eq!(out[0].widths.as_ref().unwrap().len(), 2);
+        // An even taper is kept as one move; a bump in width is kept.
+        let taper: Vec<f64> = (0..=200).map(|k| 0.3 + 0.2 * k as f64 / 200.0).collect();
+        let out = merge_straight(vec![ExtrusionPath::variable(Role::InnerWall, pts.clone(), taper)]);
+        assert_eq!(out[0].points.len(), 2);
+        let mut bump = vec![0.45; 201];
+        bump[100] = 0.5;
+        let out = merge_straight(vec![ExtrusionPath::variable(Role::InnerWall, pts.clone(), bump)]);
+        assert!(out[0].points.len() >= 3 && out[0].points.contains(&[11.0, 1.0]));
+        // Corners stay; a closed square keeps its four corners.
+        let mut sq: Vec<Point> = Vec::new();
+        for k in 0..10 { sq.push([k as f64, 0.0]); }
+        for k in 0..10 { sq.push([10.0, k as f64]); }
+        for k in 0..10 { sq.push([10.0 - k as f64, 10.0]); }
+        for k in 0..10 { sq.push([0.0, 10.0 - k as f64]); }
+        let mut c = ExtrusionPath::new(Role::OuterWall, sq, true, 0.45);
+        c.overhang = Some(vec![false; 40]);
+        let out = merge_straight(vec![c]);
+        assert_eq!(out[0].points, vec![[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]]);
+        assert_eq!(out[0].overhang.as_ref().unwrap().len(), 4);
+        // A change of overhang flag splits the run.
+        let mut o = ExtrusionPath::new(Role::OuterWall, pts, false, 0.45);
+        let mut f = vec![false; 200];
+        for x in f.iter_mut().skip(50) { *x = true; }
+        o.overhang = Some(f);
+        let out = merge_straight(vec![o]);
+        assert_eq!(out[0].points.len(), 3);
+        assert_eq!(out[0].overhang.as_ref().unwrap(), &vec![false, true]);
+        assert!((out[0].length() - 22.0).abs() < 1e-9);
+    }
+
     use super::*;
 
     #[test]
