@@ -88,21 +88,26 @@ impl CalibrationKind {
     }
 }
 
-/// A box whose front and back faces lean back at the gantry angle, so it
-/// covers exactly the layers from belt position `y0` to `y0 + len`.
-pub fn layer_block(x0: f64, width: f64, y0: f64, len: f64, height: f64, gantry_deg: f64) -> Mesh {
-    let cot = 1.0 / gantry_deg.to_radians().tan();
-    let s = -height * cot; // the top sits further forward
-    let (x1, y1) = (x0 + width, y0 + len);
+/// An upright box standing on the belt, `len` long along it. Its first
+/// layers are thin slivers at its bottom front edge, so it grows up from the
+/// belt like any part. It covers the layers from belt position `y0` to
+/// `y0 + len + height · cot θ` (see [`layer_block_span`]).
+///
+/// (Front and back faces leaning along the layers, as before, made the whole
+/// front face the first layer, printed in mid-air with only its bottom edge on
+/// the belt: every test piece started as a blob.)
+pub fn layer_block(x0: f64, width: f64, y0: f64, len: f64, height: f64, _gantry_deg: f64) -> Mesh {
+    let x1 = x0 + width;
+    let y1 = y0 + len;
     let v = vec![
         [x0, y0, 0.0],
         [x1, y0, 0.0],
         [x1, y1, 0.0],
         [x0, y1, 0.0],
-        [x0, y0 + s, height],
-        [x1, y0 + s, height],
-        [x1, y1 + s, height],
-        [x0, y1 + s, height],
+        [x0, y0, height],
+        [x1, y0, height],
+        [x1, y1, height],
+        [x0, y1, height],
     ];
     let t = vec![
         [0, 2, 1],
@@ -121,6 +126,11 @@ pub fn layer_block(x0: f64, width: f64, y0: f64, len: f64, height: f64, gantry_d
     Mesh { vertices: v, triangles: t }
 }
 
+/// Belt length (layers) covered by a [`layer_block`] `len` long.
+pub fn layer_block_span(len: f64, height: f64, gantry_deg: f64) -> f64 {
+    len + height / gantry_deg.to_radians().tan()
+}
+
 fn cuboid(x0: f64, y0: f64, z0: f64, size: [f64; 3]) -> Mesh {
     let mut m = Mesh::cube(size);
     m.translate([x0, y0, z0]);
@@ -133,12 +143,14 @@ fn row<F>(s: &Settings, n: usize, block_len: f64, gap: f64, height: f64, mut mak
 where
     F: FnMut(usize, f64) -> Mesh,
 {
-    let cot = 1.0 / s.printer.gantry_angle.to_radians().tan();
-    let start = height * cot + 1.0; // keep the leaning top on the positive side
+    // An upright block covers more layers than its length: its top is
+    // printed `height · cot θ` further along the belt than its bottom.
+    let span = layer_block_span(block_len, height, s.printer.gantry_angle);
+    let start = 1.0;
     let mut meshes = Vec::new();
     let mut at = Vec::new();
     for k in 0..n {
-        let y = start + k as f64 * (block_len + gap);
+        let y = start + k as f64 * (span + gap);
         meshes.push(make(k, y));
         // switch in the gap before the block, so the whole block gets it
         at.push(if k == 0 { f64::MIN } else { y - gap * 0.5 });
@@ -186,7 +198,7 @@ pub fn build(kind: CalibrationKind, s: &Settings) -> Calibration {
                 (Firmware::Marlin, false) => (0.0, 0.02, 11, "linear advance K"),
                 (Firmware::Marlin, true) => (0.0, 0.15, 11, "linear advance K"),
             };
-            let (meshes, at) = row(s, n, 5.0, 2.0, 10.0, |_, y| layer_block((bed - 30.0) * 0.5, 30.0, y, 5.0, 10.0, g));
+            let (meshes, at) = row(s, n, 5.0, 2.0, 7.0, |_, y| layer_block((bed - 30.0) * 0.5, 30.0, y, 5.0, 7.0, g));
             text += &format!(
                 "Pressure advance: {n} thin-walled boxes printed one after another along the belt, \
                  each with its own {cmd}. Look at the corners of each box:\n"
@@ -210,15 +222,15 @@ pub fn build(kind: CalibrationKind, s: &Settings) -> Calibration {
         CalibrationKind::Temperature => {
             let hi = (s.material.nozzle_temp / 5.0).round() * 5.0 + 15.0;
             let n = 7;
-            let (len, gap, h) = (8.0, 4.0, 14.0);
+            let (len, gap, h) = (6.0, 3.0, 11.0);
             let x0 = (bed - 34.0) * 0.5;
             let (meshes, at) = row(s, n, len, gap, h, |_, y| {
                 // two pillars and an overhanging top: stringing, overhangs and bridging
                 let mut m = layer_block(x0, 7.0, y, len, h, g);
                 m.append(&layer_block(x0 + 27.0, 7.0, y, len, h, g));
-                let cot = 1.0 / g.to_radians().tan();
+                // The lid sits on top of the pillars, front and back flush with them.
                 let top = 3.0;
-                let mut lid = layer_block(x0, 34.0, y - (h - top) * cot, len, top, g);
+                let mut lid = layer_block(x0, 34.0, y, len, top, g);
                 lid.translate([0.0, 0.0, h - top]);
                 m.append(&lid);
                 m
@@ -321,15 +333,21 @@ mod tests {
 
     #[test]
     fn blocks_are_layer_aligned() {
-        // A layer block at belt 10..16 has machine Z exactly 10..16.
-        let s = Settings::default();
+        // A block from belt 10, 6 long and 12 tall, covers machine Z 10..28
+        // at 45°, and starts on the belt: only its bottom front edge is in
+        // the first layer.
         let m = layer_block(0.0, 10.0, 10.0, 6.0, 12.0, 45.0);
         let t = crate::belt::BeltTransform::new(45.0);
         let zs: Vec<f64> = m.vertices.iter().map(|v| t.world_to_machine(*v)[2]).collect();
         let lo = zs.iter().cloned().fold(f64::MAX, f64::min);
         let hi = zs.iter().cloned().fold(f64::MIN, f64::max);
-        assert!((lo - 10.0).abs() < 1e-9 && (hi - 16.0).abs() < 1e-9, "{lo} {hi}");
-        let _ = s;
+        assert!((lo - 10.0).abs() < 1e-9 && (hi - 28.0).abs() < 1e-9, "{lo} {hi}");
+        assert!((layer_block_span(6.0, 12.0, 45.0) - 18.0).abs() < 1e-9);
+        for (v, z) in m.vertices.iter().zip(&zs) {
+            if (z - lo).abs() < 1e-9 {
+                assert_eq!(v[2], 0.0, "first layer must stand on the belt: {v:?}");
+            }
+        }
     }
 
     #[test]
@@ -339,6 +357,17 @@ mod tests {
             let c = build(kind, &s);
             let r = slice_plate(&c.plate, &s, &|_, _| {}).unwrap_or_else(|e| panic!("{kind:?}: {e}"));
             assert!(r.stats.filament_mm > 50.0, "{kind:?}");
+            // Every piece starts on the belt: its first layer is only its
+            // bottom front edge, never a face hanging in the air.
+            let t = crate::belt::BeltTransform::new(s.printer.gantry_angle);
+            for o in &c.plate.objects {
+                let lo = o.mesh.vertices.iter().map(|v| t.world_to_machine(*v)[2]).fold(f64::MAX, f64::min);
+                for v in &o.mesh.vertices {
+                    if (t.world_to_machine(*v)[2] - lo).abs() < 1e-6 {
+                        assert!(v[2].abs() < 1e-6, "{kind:?} {}: first layer in the air at {v:?}", o.name);
+                    }
+                }
+            }
             // The test pieces lean with the gantry but never touch.
             assert!(!r.warnings.iter().any(|w| w.contains("overlap")), "{kind:?}: {:?}", r.warnings);
             let changes = r.gcode.matches("; calibration:").count();
