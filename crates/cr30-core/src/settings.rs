@@ -111,6 +111,11 @@ pub struct PrinterSettings {
     /// PTFE tube (the stock CR-30). Bowden needs longer retractions and much
     /// more pressure advance than a direct drive.
     pub bowden: bool,
+    /// Belt levelling: `[x, y]` points across the belt, where `y` is the
+    /// gantry height (machine Y) at which paper just drags under the nozzle
+    /// at that `x`. Every move is raised to follow them (see `level`).
+    /// Empty: the belt is taken to be at Y = 0 everywhere.
+    pub belt_level: Vec<[f64; 2]>,
     pub retract_length: f64,
     pub retract_speed: f64,
     pub deretract_extra: f64,
@@ -145,6 +150,7 @@ impl Default for PrinterSettings {
             travel_accel: 3000.0,
             square_corner_velocity: 5.0,
             bowden: true,
+            belt_level: Vec::new(),
             retract_length: Self::default_retraction(true).0,
             retract_speed: Self::default_retraction(true).1,
             deretract_extra: 0.0,

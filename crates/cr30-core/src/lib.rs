@@ -9,6 +9,7 @@ pub mod gcode_import;
 pub mod geom;
 pub mod infill;
 pub mod layers;
+pub mod level;
 pub mod lightning;
 pub mod medial;
 pub mod mesh;

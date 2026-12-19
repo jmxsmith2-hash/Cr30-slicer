@@ -168,22 +168,24 @@ pub fn build(kind: CalibrationKind, s: &Settings) -> Calibration {
         CalibrationKind::Flow => {
             let f0 = s.material.flow_ratio;
             let n = 7;
-            let (w, gap) = (22.0, 5.0);
-            let total = n as f64 * w + (n as f64 - 1.0) * gap;
-            let x0 = ((bed - total) * 0.5).max(0.0);
-            text += "Flow ratio: seven slabs side by side across the belt, each printed with a \
+            // One after another along the belt in the middle, not side by
+            // side: seven slabs across the belt put ~150 mm of line on the
+            // belt every layer, and any unevenness across it makes the nozzle
+            // knock (seen on a CR-30).
+            let (w, len, gap, h) = (20.0, 12.0, 5.0, 3.0);
+            let x0 = ((bed - w) * 0.5).max(0.0);
+            let span = layer_block_span(len, h, g);
+            text += "Flow ratio: seven slabs one after another along the belt, each printed with a \
                      different flow. Compare their flat tops once cool:\n";
             for k in 0..n {
                 let f = ((f0 + (k as f64 - 3.0) * 0.03) * 1000.0).round() / 1000.0;
-                let mut o = PlateObject::new(format!("Flow {f:.3}"), cuboid(x0 + k as f64 * (w + gap), 0.0, 0.0, [w, 24.0, 3.0]));
+                let y = 1.0 + k as f64 * (span + gap);
+                let mut o = PlateObject::new(format!("Flow {f:.3}"), layer_block(x0, w, y, len, h, g));
                 o.overrides.flow_ratio = Some(f);
                 values.push(f);
                 o.overrides.top_layers = Some(4);
                 plate.objects.push(o);
-                text += &format!(
-                    "  slab {} (from the X=0 side, where the purge line starts): flow {f:.3}\n",
-                    k + 1
-                );
+                text += &format!("  slab {} (counting from the first off the belt): flow {f:.3}\n", k + 1);
             }
             text += "Pick the slab whose top is smooth with no gaps between lines and no ridges or \
                      shine from excess plastic, and set the material's flow ratio to its value. \

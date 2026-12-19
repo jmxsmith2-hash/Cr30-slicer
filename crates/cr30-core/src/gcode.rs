@@ -818,6 +818,7 @@ pub fn write_gcode(
         stats.filament_g
     );
     let gcode = w.out.replacen("ESTIMATE_PLACEHOLDER", &est, 1);
+    let gcode = crate::level::apply(&gcode, &pr.belt_level, pr.gantry_travel);
     GcodeOutput { gcode, stats }
 }
 
