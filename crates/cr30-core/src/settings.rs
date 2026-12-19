@@ -1,0 +1,397 @@
+//! All slicer settings. Grouped into printer, material and process profiles,
+//! each serialisable to TOML so they can be saved and shared.
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub enum Firmware {
+    Klipper,
+    Marlin,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub enum InfillPattern {
+    Rectilinear,
+    Grid,
+    Gyroid,
+    Honeycomb,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub enum SeamMode {
+    /// Line seams up on one side, preferring hidden concave corners.
+    Aligned,
+    /// Start each loop at the point nearest the nozzle (fastest).
+    Nearest,
+    /// Scatter seams to avoid a visible line.
+    Random,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub enum WallOrder {
+    InnerOuter,
+    OuterInner,
+    /// Inner, then outer, then remaining inner walls: best surface + accuracy.
+    InnerOuterInner,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PrinterSettings {
+    pub name: String,
+    pub firmware: Firmware,
+    /// Usable width across the belt (machine X), mm.
+    pub bed_width: f64,
+    /// Max travel along the 45° gantry (machine Y), mm.
+    pub gantry_travel: f64,
+    /// Angle between the gantry and the belt surface, degrees. CR-30: 45.
+    pub gantry_angle: f64,
+    /// +1 when the belt advances towards +Z as parts move away from the nozzle.
+    pub belt_direction: f64,
+    /// Multiplier for belt (Z) moves, for firmware that scales belt steps.
+    pub belt_scale: f64,
+    pub nozzle_diameter: f64,
+    pub filament_diameter: f64,
+    pub max_accel: f64,
+    pub max_speed: f64,
+    pub travel_speed: f64,
+    pub travel_accel: f64,
+    /// Klipper square_corner_velocity / Marlin jerk equivalent, mm/s.
+    pub square_corner_velocity: f64,
+    pub retract_length: f64,
+    pub retract_speed: f64,
+    pub deretract_extra: f64,
+    pub retract_min_travel: f64,
+    pub wipe_distance: f64,
+    pub start_gcode: String,
+    pub end_gcode: String,
+    /// Sonic Pad / Moonraker address, e.g. 192.168.1.50 (port 7125 default).
+    pub moonraker_host: String,
+}
+
+impl Default for PrinterSettings {
+    fn default() -> Self {
+        PrinterSettings {
+            name: "Creality CR-30 (Sonic Pad / Klipper)".into(),
+            firmware: Firmware::Klipper,
+            bed_width: 200.0,
+            gantry_travel: 240.0,
+            gantry_angle: 45.0,
+            belt_direction: 1.0,
+            belt_scale: 1.0,
+            nozzle_diameter: 0.4,
+            filament_diameter: 1.75,
+            max_accel: 5000.0,
+            max_speed: 300.0,
+            travel_speed: 250.0,
+            travel_accel: 5000.0,
+            square_corner_velocity: 5.0,
+            retract_length: 0.8,
+            retract_speed: 40.0,
+            deretract_extra: 0.0,
+            retract_min_travel: 1.5,
+            wipe_distance: 1.0,
+            start_gcode: DEFAULT_START_KLIPPER.into(),
+            end_gcode: DEFAULT_END.into(),
+            moonraker_host: String::new(),
+        }
+    }
+}
+
+pub const DEFAULT_START_KLIPPER: &str = "\
+; --- CR-30 start (Klipper) ---
+M140 S{bed_temp}
+M104 S{first_layer_nozzle_temp}
+G28 X Y              ; home X and gantry. The belt (Z) has no real home.
+G92 Z0               ; belt position = 0 (needs homing_override / set_position_z in printer.cfg)
+M190 S{bed_temp}
+M109 S{first_layer_nozzle_temp}
+G90
+M83
+G92 E0
+; purge line on the belt, across X, close to the belt surface
+G1 X5 Y0.3 F6000
+G1 X{purge_end_x} Y0.3 E12 F1200
+G1 Z3 F600           ; advance belt past the purge line
+G92 Z0
+";
+
+pub const DEFAULT_START_MARLIN: &str = "\
+; --- CR-30 start (Marlin) ---
+M140 S{bed_temp}
+M104 S{first_layer_nozzle_temp}
+G28
+G92 Z0
+M190 S{bed_temp}
+M109 S{first_layer_nozzle_temp}
+G90
+M83
+G92 E0
+G1 X5 Y0.3 F6000
+G1 X{purge_end_x} Y0.3 E12 F1200
+G1 Z3 F600
+G92 Z0
+";
+
+pub const DEFAULT_END: &str = "\
+; --- end ---
+M104 S0
+M140 S0
+M106 S0
+G91
+G1 Y10 F3000         ; lift gantry away from the part
+G1 Z20 F1200         ; roll the finished part forward
+G90
+M84 X Y E
+";
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MaterialSettings {
+    pub name: String,
+    pub nozzle_temp: f64,
+    pub first_layer_nozzle_temp: f64,
+    pub bed_temp: f64,
+    /// Max volumetric flow the hotend can melt, mm³/s.
+    pub max_volumetric_flow: f64,
+    pub flow_ratio: f64,
+    pub density: f64,
+    pub cost_per_kg: f64,
+    /// Klipper pressure advance (emitted with SET_PRESSURE_ADVANCE), 0 = leave.
+    pub pressure_advance: f64,
+    pub fan_min: f64,
+    pub fan_max: f64,
+    pub fan_off_first_layers: u32,
+    /// Slow down when a layer would be faster than this, seconds.
+    pub min_layer_time: f64,
+    pub min_print_speed: f64,
+}
+
+impl Default for MaterialSettings {
+    fn default() -> Self {
+        MaterialSettings {
+            name: "Generic PLA".into(),
+            // A few degrees hotter than brass defaults: a hardened/steel nozzle
+            // transfers heat less well.
+            nozzle_temp: 215.0,
+            first_layer_nozzle_temp: 220.0,
+            bed_temp: 60.0,
+            // Stock CR-30 hotend with a non-brass nozzle: conservative.
+            max_volumetric_flow: 11.0,
+            flow_ratio: 0.98,
+            density: 1.24,
+            cost_per_kg: 20.0,
+            pressure_advance: 0.045,
+            fan_min: 80.0,
+            fan_max: 100.0,
+            fan_off_first_layers: 1,
+            min_layer_time: 6.0,
+            min_print_speed: 15.0,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProcessSettings {
+    pub name: String,
+    /// Layer thickness measured perpendicular to the layer, mm.
+    pub layer_height: f64,
+    pub line_width: f64,
+    pub outer_wall_width: f64,
+    pub first_layer_width: f64,
+    pub wall_count: u32,
+    pub wall_order: WallOrder,
+    pub top_layers: u32,
+    pub bottom_layers: u32,
+    /// Solid thickness against the belt surface, mm.
+    pub belt_floor_thickness: f64,
+    pub infill_density: f64,
+    pub infill_pattern: InfillPattern,
+    pub infill_wall_overlap: f64,
+    pub seam: SeamMode,
+    pub gap_fill: bool,
+    pub thin_walls: bool,
+    /// Treat the first N layers of each part as initial layers (slow, wide).
+    pub initial_layers: u32,
+    /// Distance from the belt (along the gantry) printed at belt-contact speed, mm.
+    pub belt_contact_band: f64,
+    pub belt_contact_flow: f64,
+
+    // speeds, mm/s
+    pub outer_wall_speed: f64,
+    pub inner_wall_speed: f64,
+    pub infill_speed: f64,
+    pub solid_infill_speed: f64,
+    pub top_speed: f64,
+    pub support_speed: f64,
+    pub gap_fill_speed: f64,
+    pub initial_layer_speed: f64,
+    pub belt_contact_speed: f64,
+    pub overhang_speed: f64,
+    pub small_perimeter_speed: f64,
+    pub small_perimeter_threshold: f64,
+
+    // accelerations, mm/s²
+    pub outer_wall_accel: f64,
+    pub inner_wall_accel: f64,
+    pub infill_accel: f64,
+    pub top_accel: f64,
+    pub initial_layer_accel: f64,
+
+    // supports
+    pub support_enabled: bool,
+    pub support_angle: f64,
+    pub support_density: f64,
+    pub support_xy_gap: f64,
+    pub support_interface_layers: u32,
+    pub support_min_area: f64,
+
+    // batch production on the belt
+    pub copies: u32,
+    pub copy_gap: f64,
+
+    pub ironing: bool,
+    pub ironing_flow: f64,
+    pub ironing_speed: f64,
+}
+
+impl Default for ProcessSettings {
+    fn default() -> Self {
+        ProcessSettings {
+            name: "0.20mm Standard".into(),
+            layer_height: 0.2,
+            line_width: 0.45,
+            outer_wall_width: 0.42,
+            first_layer_width: 0.5,
+            wall_count: 3,
+            wall_order: WallOrder::InnerOuterInner,
+            top_layers: 5,
+            bottom_layers: 4,
+            belt_floor_thickness: 0.8,
+            infill_density: 0.15,
+            infill_pattern: InfillPattern::Gyroid,
+            infill_wall_overlap: 0.15,
+            seam: SeamMode::Aligned,
+            gap_fill: true,
+            thin_walls: true,
+            initial_layers: 3,
+            belt_contact_band: 0.6,
+            belt_contact_flow: 1.05,
+            outer_wall_speed: 120.0,
+            inner_wall_speed: 180.0,
+            infill_speed: 220.0,
+            solid_infill_speed: 160.0,
+            top_speed: 120.0,
+            support_speed: 150.0,
+            gap_fill_speed: 80.0,
+            initial_layer_speed: 35.0,
+            belt_contact_speed: 40.0,
+            overhang_speed: 30.0,
+            small_perimeter_speed: 50.0,
+            small_perimeter_threshold: 15.0,
+            outer_wall_accel: 2500.0,
+            inner_wall_accel: 4000.0,
+            infill_accel: 5000.0,
+            top_accel: 2000.0,
+            initial_layer_accel: 800.0,
+            support_enabled: false,
+            support_angle: 55.0,
+            support_density: 0.18,
+            support_xy_gap: 0.6,
+            support_interface_layers: 2,
+            support_min_area: 1.0,
+            copies: 1,
+            copy_gap: 10.0,
+            ironing: false,
+            ironing_flow: 0.12,
+            ironing_speed: 40.0,
+        }
+    }
+}
+
+impl ProcessSettings {
+    pub fn detail() -> Self {
+        ProcessSettings {
+            name: "0.12mm Fine Detail".into(),
+            layer_height: 0.12,
+            line_width: 0.42,
+            outer_wall_width: 0.4,
+            wall_count: 3,
+            top_layers: 7,
+            bottom_layers: 6,
+            outer_wall_speed: 60.0,
+            inner_wall_speed: 120.0,
+            infill_speed: 180.0,
+            solid_infill_speed: 120.0,
+            top_speed: 80.0,
+            outer_wall_accel: 1500.0,
+            inner_wall_accel: 3000.0,
+            small_perimeter_speed: 30.0,
+            overhang_speed: 20.0,
+            seam: SeamMode::Aligned,
+            ..Default::default()
+        }
+    }
+
+    pub fn speed() -> Self {
+        ProcessSettings {
+            name: "0.28mm Speed".into(),
+            layer_height: 0.28,
+            line_width: 0.5,
+            outer_wall_width: 0.45,
+            wall_count: 2,
+            top_layers: 4,
+            bottom_layers: 3,
+            infill_density: 0.12,
+            infill_pattern: InfillPattern::Grid,
+            outer_wall_speed: 150.0,
+            inner_wall_speed: 220.0,
+            infill_speed: 260.0,
+            solid_infill_speed: 200.0,
+            outer_wall_accel: 3500.0,
+            inner_wall_accel: 5000.0,
+            ..Default::default()
+        }
+    }
+
+    pub fn presets() -> Vec<ProcessSettings> {
+        vec![Self::detail(), Self::default(), Self::speed()]
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub printer: PrinterSettings,
+    pub material: MaterialSettings,
+    pub process: ProcessSettings,
+}
+
+impl Settings {
+    pub fn to_toml(&self) -> String {
+        toml::to_string_pretty(self).unwrap_or_default()
+    }
+    pub fn from_toml(s: &str) -> Result<Self, toml::de::Error> {
+        toml::from_str(s)
+    }
+
+    /// Belt (Z) advance between layers so that the perpendicular layer
+    /// thickness equals `layer_height`.
+    pub fn belt_step(&self) -> f64 {
+        self.process.layer_height / self.printer.gantry_angle.to_radians().sin()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn toml_roundtrip() {
+        let s = Settings::default();
+        let t = s.to_toml();
+        let s2 = Settings::from_toml(&t).unwrap();
+        assert_eq!(s2.process.wall_count, s.process.wall_count);
+        assert!((s.belt_step() - 0.2 * 2f64.sqrt()).abs() < 1e-9);
+    }
+}

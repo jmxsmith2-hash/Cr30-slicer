@@ -1,0 +1,20 @@
+[package]
+name = "cr30-gui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "cr30-slicer"
+path = "src/main.rs"
+
+[dependencies]
+cr30-core = { path = "../cr30-core" }
+eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "persistence"] }
+egui_glow = "0.38"
+glow = "0.18"
+rfd = "0.18"
+ureq = "3"
+serde = { version = "1", features = ["derive"] }
+toml = "1.2"
+directories = "6"

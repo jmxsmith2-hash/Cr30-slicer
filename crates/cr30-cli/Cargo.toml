@@ -1,0 +1,12 @@
+[package]
+name = "cr30-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "cr30-slice"
+path = "src/main.rs"
+
+[dependencies]
+cr30-core = { path = "../cr30-core" }

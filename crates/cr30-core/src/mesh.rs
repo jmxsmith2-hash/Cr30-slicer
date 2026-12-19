@@ -1,0 +1,428 @@
+//! Triangle meshes: loading STL / 3MF, welding and transforms.
+//!
+//! World coordinates: X across the belt, Y along the belt (direction parts
+//! travel away from the nozzle), Z up from the belt surface.
+
+use std::collections::HashMap;
+use std::io::{Cursor, Read};
+use std::path::Path;
+
+#[derive(Debug, thiserror::Error)]
+pub enum MeshError {
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("invalid file: {0}")]
+    Invalid(String),
+    #[error("unsupported file type: {0}")]
+    Unsupported(String),
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Mesh {
+    pub vertices: Vec<[f64; 3]>,
+    pub triangles: Vec<[u32; 3]>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Aabb {
+    pub min: [f64; 3],
+    pub max: [f64; 3],
+}
+
+impl Aabb {
+    pub fn size(&self) -> [f64; 3] {
+        [self.max[0] - self.min[0], self.max[1] - self.min[1], self.max[2] - self.min[2]]
+    }
+}
+
+impl Mesh {
+    /// Build an indexed mesh from a triangle soup, merging coincident vertices.
+    pub fn from_soup(tris: &[[[f64; 3]; 3]]) -> Mesh {
+        let mut map: HashMap<[i64; 3], u32> = HashMap::with_capacity(tris.len() * 2);
+        let mut vertices = Vec::with_capacity(tris.len() / 2 + 3);
+        let mut triangles = Vec::with_capacity(tris.len());
+        let q = |v: f64| (v * 1e5).round() as i64; // 10 nm weld tolerance
+        for t in tris {
+            let mut idx = [0u32; 3];
+            for k in 0..3 {
+                let key = [q(t[k][0]), q(t[k][1]), q(t[k][2])];
+                idx[k] = *map.entry(key).or_insert_with(|| {
+                    vertices.push(t[k]);
+                    (vertices.len() - 1) as u32
+                });
+            }
+            if idx[0] != idx[1] && idx[1] != idx[2] && idx[0] != idx[2] {
+                triangles.push(idx);
+            }
+        }
+        Mesh { vertices, triangles }
+    }
+
+    pub fn load(path: &Path) -> Result<Mesh, MeshError> {
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .unwrap_or_default();
+        let data = std::fs::read(path)?;
+        match ext.as_str() {
+            "stl" => Self::from_stl_bytes(&data),
+            "3mf" => Self::from_3mf_bytes(&data),
+            other => Err(MeshError::Unsupported(other.to_string())),
+        }
+    }
+
+    pub fn from_stl_bytes(data: &[u8]) -> Result<Mesh, MeshError> {
+        // Binary STL: 80 byte header + u32 count + 50 bytes per triangle.
+        if data.len() >= 84 {
+            let n = u32::from_le_bytes([data[80], data[81], data[82], data[83]]) as usize;
+            if 84 + n * 50 == data.len() {
+                let mut tris = Vec::with_capacity(n);
+                for i in 0..n {
+                    let o = 84 + i * 50 + 12;
+                    let f = |k: usize| {
+                        let b = &data[o + k * 4..o + k * 4 + 4];
+                        f32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f64
+                    };
+                    tris.push([[f(0), f(1), f(2)], [f(3), f(4), f(5)], [f(6), f(7), f(8)]]);
+                }
+                return Ok(Mesh::from_soup(&tris));
+            }
+        }
+        // ASCII STL
+        let text = String::from_utf8_lossy(data);
+        let mut verts = Vec::new();
+        for line in text.lines() {
+            let l = line.trim_start();
+            if let Some(rest) = l.strip_prefix("vertex") {
+                let v: Vec<f64> = rest.split_whitespace().filter_map(|s| s.parse().ok()).collect();
+                if v.len() == 3 {
+                    verts.push([v[0], v[1], v[2]]);
+                }
+            }
+        }
+        if verts.is_empty() || verts.len() % 3 != 0 {
+            return Err(MeshError::Invalid("could not parse STL".into()));
+        }
+        let tris: Vec<[[f64; 3]; 3]> = verts.chunks(3).map(|c| [c[0], c[1], c[2]]).collect();
+        Ok(Mesh::from_soup(&tris))
+    }
+
+    /// Load all build items of a 3MF file into one mesh.
+    pub fn from_3mf_bytes(data: &[u8]) -> Result<Mesh, MeshError> {
+        let mut zip = zip::ZipArchive::new(Cursor::new(data))
+            .map_err(|e| MeshError::Invalid(format!("3MF zip: {e}")))?;
+        let mut models: HashMap<String, String> = HashMap::new();
+        for i in 0..zip.len() {
+            let mut f = zip.by_index(i).map_err(|e| MeshError::Invalid(e.to_string()))?;
+            let name = f.name().map(|n| n.to_string()).unwrap_or_default();
+            if name.to_ascii_lowercase().ends_with(".model") {
+                let mut s = String::new();
+                f.read_to_string(&mut s)?;
+                models.insert(format!("/{}", name.trim_start_matches('/')), s);
+            }
+        }
+        let main_key = models
+            .keys()
+            .find(|k| k.to_ascii_lowercase() == "/3d/3dmodel.model")
+            .cloned()
+            .or_else(|| models.keys().next().cloned())
+            .ok_or_else(|| MeshError::Invalid("3MF has no model".into()))?;
+        let mut parsed: HashMap<String, ThreeMfModel> = HashMap::new();
+        for (k, v) in &models {
+            parsed.insert(k.clone(), parse_3mf_model(v)?);
+        }
+        let main = &parsed[&main_key];
+        let mut tris = Vec::new();
+        for (id, tf) in &main.build {
+            emit_object(&parsed, &main_key, *id, tf, &mut tris, 0);
+        }
+        if tris.is_empty() {
+            return Err(MeshError::Invalid("3MF contained no triangles".into()));
+        }
+        Ok(Mesh::from_soup(&tris))
+    }
+
+    pub fn bounds(&self) -> Aabb {
+        let mut min = [f64::MAX; 3];
+        let mut max = [f64::MIN; 3];
+        for v in &self.vertices {
+            for k in 0..3 {
+                min[k] = min[k].min(v[k]);
+                max[k] = max[k].max(v[k]);
+            }
+        }
+        if self.vertices.is_empty() {
+            min = [0.0; 3];
+            max = [0.0; 3];
+        }
+        Aabb { min, max }
+    }
+
+    pub fn transform(&mut self, m: &[[f64; 4]; 3]) {
+        for v in &mut self.vertices {
+            *v = apply(m, *v);
+        }
+        // Mirroring transforms flip winding; restore outward normals.
+        let det = m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
+            - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
+            + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
+        if det < 0.0 {
+            for t in &mut self.triangles {
+                t.swap(1, 2);
+            }
+        }
+    }
+
+    pub fn translate(&mut self, d: [f64; 3]) {
+        for v in &mut self.vertices {
+            v[0] += d[0];
+            v[1] += d[1];
+            v[2] += d[2];
+        }
+    }
+
+    pub fn scale(&mut self, s: [f64; 3]) {
+        let m = [[s[0], 0.0, 0.0, 0.0], [0.0, s[1], 0.0, 0.0], [0.0, 0.0, s[2], 0.0]];
+        self.transform(&m);
+    }
+
+    /// Rotate about a world axis (0=X,1=Y,2=Z) by `deg` degrees around the mesh centre.
+    pub fn rotate(&mut self, axis: usize, deg: f64) {
+        let b = self.bounds();
+        let c = [(b.min[0] + b.max[0]) / 2.0, (b.min[1] + b.max[1]) / 2.0, (b.min[2] + b.max[2]) / 2.0];
+        self.translate([-c[0], -c[1], -c[2]]);
+        let (s, co) = deg.to_radians().sin_cos();
+        let m = match axis {
+            0 => [[1.0, 0.0, 0.0, 0.0], [0.0, co, -s, 0.0], [0.0, s, co, 0.0]],
+            1 => [[co, 0.0, s, 0.0], [0.0, 1.0, 0.0, 0.0], [-s, 0.0, co, 0.0]],
+            _ => [[co, -s, 0.0, 0.0], [s, co, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]],
+        };
+        self.transform(&m);
+        self.translate(c);
+    }
+
+    /// Put the mesh on the belt: lowest point at Z=0, front at Y=0, centred in X.
+    pub fn place_on_belt(&mut self, bed_width: f64) {
+        let b = self.bounds();
+        let cx = (b.min[0] + b.max[0]) / 2.0;
+        self.translate([bed_width / 2.0 - cx, -b.min[1], -b.min[2]]);
+    }
+
+    pub fn append(&mut self, other: &Mesh) {
+        let off = self.vertices.len() as u32;
+        self.vertices.extend_from_slice(&other.vertices);
+        self.triangles
+            .extend(other.triangles.iter().map(|t| [t[0] + off, t[1] + off, t[2] + off]));
+    }
+
+    /// Count edges not shared by exactly two triangles (0 for a watertight mesh).
+    pub fn open_edges(&self) -> usize {
+        let mut m: HashMap<(u32, u32), i32> = HashMap::new();
+        for t in &self.triangles {
+            for k in 0..3 {
+                let a = t[k];
+                let b = t[(k + 1) % 3];
+                *m.entry((a.min(b), a.max(b))).or_default() += 1;
+            }
+        }
+        m.values().filter(|&&c| c != 2).count()
+    }
+
+    /// Simple cube, handy for tests and calibration.
+    pub fn cube(size: [f64; 3]) -> Mesh {
+        let [x, y, z] = size;
+        let v = [
+            [0.0, 0.0, 0.0], [x, 0.0, 0.0], [x, y, 0.0], [0.0, y, 0.0],
+            [0.0, 0.0, z], [x, 0.0, z], [x, y, z], [0.0, y, z],
+        ];
+        let t: [[u32; 3]; 12] = [
+            [0, 2, 1], [0, 3, 2], [4, 5, 6], [4, 6, 7], [0, 1, 5], [0, 5, 4],
+            [1, 2, 6], [1, 6, 5], [2, 3, 7], [2, 7, 6], [3, 0, 4], [3, 4, 7],
+        ];
+        Mesh { vertices: v.to_vec(), triangles: t.to_vec() }
+    }
+}
+
+pub fn apply(m: &[[f64; 4]; 3], v: [f64; 3]) -> [f64; 3] {
+    [
+        m[0][0] * v[0] + m[0][1] * v[1] + m[0][2] * v[2] + m[0][3],
+        m[1][0] * v[0] + m[1][1] * v[1] + m[1][2] * v[2] + m[1][3],
+        m[2][0] * v[0] + m[2][1] * v[1] + m[2][2] * v[2] + m[2][3],
+    ]
+}
+
+fn compose(a: &[[f64; 4]; 3], b: &[[f64; 4]; 3]) -> [[f64; 4]; 3] {
+    // a ∘ b (apply b first)
+    let mut r = [[0.0; 4]; 3];
+    for i in 0..3 {
+        for j in 0..4 {
+            let mut s = if j == 3 { a[i][3] } else { 0.0 };
+            for k in 0..3 {
+                s += a[i][k] * b[k][j];
+            }
+            r[i][j] = s;
+        }
+    }
+    r
+}
+
+const IDENTITY: [[f64; 4]; 3] = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]];
+
+#[derive(Default)]
+struct ThreeMfObject {
+    vertices: Vec<[f64; 3]>,
+    triangles: Vec<[u32; 3]>,
+    components: Vec<(Option<String>, u32, [[f64; 4]; 3])>,
+}
+
+#[derive(Default)]
+struct ThreeMfModel {
+    objects: HashMap<u32, ThreeMfObject>,
+    build: Vec<(u32, [[f64; 4]; 3])>,
+    unit_scale: f64,
+}
+
+fn parse_transform(s: &str) -> [[f64; 4]; 3] {
+    let v: Vec<f64> = s.split_whitespace().filter_map(|x| x.parse().ok()).collect();
+    if v.len() != 12 {
+        return IDENTITY;
+    }
+    // 3MF: row-major 4x3, points are row vectors: p' = p * M
+    [
+        [v[0], v[3], v[6], v[9]],
+        [v[1], v[4], v[7], v[10]],
+        [v[2], v[5], v[8], v[11]],
+    ]
+}
+
+fn parse_3mf_model(xml: &str) -> Result<ThreeMfModel, MeshError> {
+    use quick_xml::events::Event;
+    let mut reader = quick_xml::Reader::from_str(xml);
+    let mut model = ThreeMfModel { unit_scale: 1.0, ..Default::default() };
+    let mut cur: Option<(u32, ThreeMfObject)> = None;
+    loop {
+        let ev = reader.read_event().map_err(|e| MeshError::Invalid(format!("3MF xml: {e}")))?;
+        let (e, is_end_tag) = match &ev {
+            Event::Start(e) => (Some(e.clone()), false),
+            Event::Empty(e) => (Some(e.clone()), false),
+            Event::End(e) => {
+                if e.local_name().as_ref() == "object" {
+                    if let Some((id, o)) = cur.take() {
+                        model.objects.insert(id, o);
+                    }
+                }
+                (None, true)
+            }
+            Event::Eof => break,
+            _ => (None, false),
+        };
+        let _ = is_end_tag;
+        let Some(e) = e else { continue };
+        let mut attrs: HashMap<String, String> = HashMap::new();
+        for a in e.attributes().flatten() {
+            let key = a.key.local_name().as_ref().to_string();
+            let val = a.value.as_ref().to_string();
+            attrs.insert(key, val);
+        }
+        let num = |k: &str| attrs.get(k).and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
+        match e.local_name().as_ref() {
+            "model" => {
+                model.unit_scale = match attrs.get("unit").map(|s| s.as_str()) {
+                    Some("micron") => 0.001,
+                    Some("centimeter") => 10.0,
+                    Some("inch") => 25.4,
+                    Some("foot") => 304.8,
+                    Some("meter") => 1000.0,
+                    _ => 1.0,
+                }
+            }
+            "object" => {
+                let id = num("id") as u32;
+                cur = Some((id, ThreeMfObject::default()));
+            }
+            "vertex" => {
+                if let Some((_, o)) = cur.as_mut() {
+                    o.vertices.push([num("x"), num("y"), num("z")]);
+                }
+            }
+            "triangle" => {
+                if let Some((_, o)) = cur.as_mut() {
+                    o.triangles.push([num("v1") as u32, num("v2") as u32, num("v3") as u32]);
+                }
+            }
+            "component" => {
+                if let Some((_, o)) = cur.as_mut() {
+                    let tf = attrs.get("transform").map(|s| parse_transform(s)).unwrap_or(IDENTITY);
+                    o.components.push((attrs.get("path").cloned(), num("objectid") as u32, tf));
+                }
+            }
+            "item" => {
+                let tf = attrs.get("transform").map(|s| parse_transform(s)).unwrap_or(IDENTITY);
+                model.build.push((num("objectid") as u32, tf));
+            }
+            _ => {}
+        }
+    }
+    Ok(model)
+}
+
+fn emit_object(
+    models: &HashMap<String, ThreeMfModel>,
+    key: &str,
+    id: u32,
+    tf: &[[f64; 4]; 3],
+    out: &mut Vec<[[f64; 3]; 3]>,
+    depth: usize,
+) {
+    if depth > 16 {
+        return;
+    }
+    let Some(model) = models.get(key) else { return };
+    let Some(obj) = model.objects.get(&id) else { return };
+    let s = model.unit_scale;
+    for t in &obj.triangles {
+        let get = |i: u32| obj.vertices.get(i as usize).copied();
+        if let (Some(a), Some(b), Some(c)) = (get(t[0]), get(t[1]), get(t[2])) {
+            let sc = |v: [f64; 3]| apply(tf, [v[0] * s, v[1] * s, v[2] * s]);
+            out.push([sc(a), sc(b), sc(c)]);
+        }
+    }
+    for (path, cid, ctf) in &obj.components {
+        let k = path.clone().unwrap_or_else(|| key.to_string());
+        let combined = compose(tf, ctf);
+        emit_object(models, &k, *cid, &combined, out, depth + 1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cube_is_watertight() {
+        let c = Mesh::cube([10.0, 20.0, 30.0]);
+        assert_eq!(c.open_edges(), 0);
+        let b = c.bounds();
+        assert_eq!(b.size(), [10.0, 20.0, 30.0]);
+    }
+
+    #[test]
+    fn ascii_stl() {
+        let s = "solid t\nfacet normal 0 0 1\nouter loop\nvertex 0 0 0\nvertex 1 0 0\nvertex 0 1 0\nendloop\nendfacet\nendsolid";
+        let m = Mesh::from_stl_bytes(s.as_bytes()).unwrap();
+        assert_eq!(m.triangles.len(), 1);
+    }
+
+    #[test]
+    fn threemf_parse() {
+        let xml = r#"<?xml version="1.0"?><model unit="millimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">
+        <resources><object id="1" type="model"><mesh><vertices>
+        <vertex x="0" y="0" z="0"/><vertex x="1" y="0" z="0"/><vertex x="0" y="1" z="0"/>
+        </vertices><triangles><triangle v1="0" v2="1" v3="2"/></triangles></mesh></object></resources>
+        <build><item objectid="1" transform="1 0 0 0 1 0 0 0 1 5 0 0"/></build></model>"#;
+        let m = parse_3mf_model(xml).unwrap();
+        assert_eq!(m.objects[&1].triangles.len(), 1);
+        assert_eq!(m.build[0].1[0][3], 5.0);
+    }
+}
