@@ -1,8 +1,11 @@
-//! Watch a print on the Sonic Pad (Moonraker): progress, temperatures, the
-//! webcam, and pause / resume / cancel.
+//! Watch the printer on the Sonic Pad (Moonraker): print state, progress,
+//! temperatures with history, the webcam, the job queue and recent prints,
+//! plus pause / resume / cancel and print speed.
 
 use crate::upload::{agent, base_url};
 use serde_json::Value;
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -16,44 +19,81 @@ pub struct PrinterStatus {
     pub hotend: (f64, f64),
     pub bed: (f64, f64),
     pub message: String,
+    /// Speed factor (M220), 1.0 = 100 %.
+    pub speed_factor: f64,
 }
+
+#[derive(Clone)]
+pub struct Job {
+    pub filename: String,
+    pub status: String,
+    pub duration: f64,
+}
+
+#[derive(Clone)]
+pub struct QueuedJob {
+    pub id: String,
+    pub filename: String,
+}
+
+/// Temperature samples kept for the graph (one every two seconds: 10 min).
+pub const TEMP_HISTORY: usize = 300;
 
 #[derive(Default)]
 pub struct Shared {
     pub status: Option<PrinterStatus>,
     pub error: Option<String>,
+    /// (hotend, bed) actual temperatures, oldest first.
+    pub temps: VecDeque<(f64, f64)>,
     /// Latest webcam snapshot, decoded: (width, height, RGBA).
     pub snapshot: Option<(usize, usize, Vec<u8>)>,
     pub snapshot_new: bool,
     pub webcam_error: Option<String>,
+    pub history: Vec<Job>,
+    pub queue: Vec<QueuedJob>,
     pub action_result: Option<String>,
 }
 
 pub struct Monitor {
     pub shared: Arc<Mutex<Shared>>,
-    stop: Arc<Mutex<bool>>,
+    stop: Arc<AtomicBool>,
+    /// Fetch webcam pictures only while someone is looking at them.
+    pub want_webcam: Arc<AtomicBool>,
     pub host: String,
 }
 
 impl Monitor {
-    /// Start polling `host` every two seconds (webcam every four).
-    pub fn start(host: &str, webcam: bool, ctx: eframe::egui::Context) -> Monitor {
+    /// Start polling `host` every two seconds.
+    pub fn start(host: &str, ctx: eframe::egui::Context) -> Monitor {
         let shared = Arc::new(Mutex::new(Shared::default()));
-        let stop = Arc::new(Mutex::new(false));
-        let (sh, st, h) = (shared.clone(), stop.clone(), host.to_string());
+        let stop = Arc::new(AtomicBool::new(false));
+        let want_webcam = Arc::new(AtomicBool::new(false));
+        let (sh, st, ww, h) = (shared.clone(), stop.clone(), want_webcam.clone(), host.to_string());
         std::thread::spawn(move || {
             let mut snapshot_url: Option<String> = None;
             let mut tick = 0u32;
-            while !*st.lock().unwrap() {
+            while !st.load(Ordering::Relaxed) {
                 match query(&h) {
                     Ok(s) => {
                         let mut g = sh.lock().unwrap();
+                        g.temps.push_back((s.hotend.0, s.bed.0));
+                        while g.temps.len() > TEMP_HISTORY {
+                            g.temps.pop_front();
+                        }
                         g.status = Some(s);
                         g.error = None;
                     }
                     Err(e) => sh.lock().unwrap().error = Some(e),
                 }
-                if webcam && tick % 2 == 0 {
+                if tick % 5 == 0 {
+                    if let Ok(jobs) = history(&h) {
+                        sh.lock().unwrap().history = jobs;
+                    }
+                    if let Ok(q) = queue(&h) {
+                        sh.lock().unwrap().queue = q;
+                    }
+                }
+                if ww.load(Ordering::Relaxed) {
                     if snapshot_url.is_none() {
                         match find_snapshot_url(&h) {
                             Ok(u) => snapshot_url = Some(u),
@@ -75,34 +115,69 @@ impl Monitor {
                 ctx.request_repaint();
                 tick += 1;
                 for _ in 0..20 {
-                    if *st.lock().unwrap() {
+                    if st.load(Ordering::Relaxed) {
                         return;
                     }
                     std::thread::sleep(Duration::from_millis(100));
                 }
             }
         });
-        Monitor { shared, stop, host: host.to_string() }
+        Monitor { shared, stop, want_webcam, host: host.to_string() }
     }
 
-    /// Pause, resume or cancel the print; the result shows in `action_result`.
-    pub fn action(&self, what: &'static str) {
+    fn post(&self, path: String, done: String) {
         let (h, sh) = (self.host.clone(), self.shared.clone());
         std::thread::spawn(move || {
-            let url = format!("{}/printer/print/{what}", base_url(&h));
+            let url = format!("{}{path}", base_url(&h));
             let r = match agent().post(&url).send(&[][..]) {
-                Ok(_) => format!("Sent {what}"),
-                Err(e) => format!("{what} failed: {e}"),
+                Ok(_) => done,
+                Err(e) => format!("Failed: {e}"),
             };
             sh.lock().unwrap().action_result = Some(r);
+        });
+    }
+
+    /// Pause, resume or cancel the print.
+    pub fn action(&self, what: &'static str) {
+        self.post(format!("/printer/print/{what}"), format!("Sent {what}"));
+    }
+
+    /// Print speed as a percentage (M220).
+    pub fn set_speed(&self, pct: u32) {
+        self.post(format!("/printer/gcode/script?script=M220%20S{pct}"), format!("Speed set to {pct} %"));
+    }
+
+    pub fn start_queue(&self) {
+        self.post("/server/job_queue/start".into(), "Queue started".into());
+    }
+
+    pub fn remove_queued(&self, id: &str) {
+        let (h, sh, id) = (self.host.clone(), self.shared.clone(), id.to_string());
+        std::thread::spawn(move || {
+            let url = format!("{}/server/job_queue/job?job_ids={id}", base_url(&h));
+            let r = match agent().delete(&url).call() {
+                Ok(_) => "Removed from the queue".to_string(),
+                Err(e) => format!("Failed: {e}"),
+            };
+            let mut g = sh.lock().unwrap();
+            g.queue.retain(|q| q.id != id);
+            g.action_result = Some(r);
         });
     }
 }
 
 impl Drop for Monitor {
     fn drop(&mut self) {
-        *self.stop.lock().unwrap() = true;
+        self.stop.store(true, Ordering::Relaxed);
     }
+}
+
+/// Upload a file and add it to the end of Moonraker's job queue.
+pub fn queue_upload(host: &str, filename: &str, gcode: &[u8]) -> Result<String, String> {
+    let name = crate::upload::upload(host, filename, gcode, false)?;
+    let url = format!("{}/server/job_queue/job?filenames={}", base_url(host), name);
+    agent().post(&url).send(&[][..]).map_err(|e| format!("{url}: {e}"))?;
+    Ok(name)
 }
 
 fn get_json(url: &str) -> Result<Value, String> {
@@ -126,15 +201,53 @@ pub fn parse_status(v: &Value) -> PrinterStatus {
         hotend: (f(&s["extruder"]["temperature"]), f(&s["extruder"]["target"])),
         bed: (f(&s["heater_bed"]["temperature"]), f(&s["heater_bed"]["target"])),
         message: s["display_status"]["message"].as_str().or_else(|| ps["message"].as_str()).unwrap_or("").to_string(),
+        speed_factor: s["gcode_move"]["speed_factor"].as_f64().unwrap_or(1.0),
     }
 }
 
 fn query(host: &str) -> Result<PrinterStatus, String> {
     let url = format!(
-        "{}/printer/objects/query?print_stats&display_status&extruder&heater_bed&virtual_sdcard",
+        "{}/printer/objects/query?print_stats&display_status&extruder&heater_bed&virtual_sdcard&gcode_move",
         base_url(host)
     );
     Ok(parse_status(&get_json(&url)?))
+}
+
+pub fn parse_history(v: &Value) -> Vec<Job> {
+    v["result"]["jobs"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .map(|j| Job {
+                    filename: j["filename"].as_str().unwrap_or("").to_string(),
+                    status: j["status"].as_str().unwrap_or("").to_string(),
+                    duration: j["print_duration"].as_f64().unwrap_or(0.0),
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn history(host: &str) -> Result<Vec<Job>, String> {
+    Ok(parse_history(&get_json(&format!("{}/server/history/list?limit=8&order=desc", base_url(host)))?))
+}
+
+pub fn parse_queue(v: &Value) -> Vec<QueuedJob> {
+    v["result"]["queued_jobs"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .map(|j| QueuedJob {
+                    id: j["job_id"].as_str().map(|s| s.to_string()).unwrap_or_else(|| j["job_id"].to_string()),
+                    filename: j["filename"].as_str().unwrap_or("").to_string(),
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn queue(host: &str) -> Result<Vec<QueuedJob>, String> {
+    Ok(parse_queue(&get_json(&format!("{}/server/job_queue/status", base_url(host)))?))
 }
 
 /// The first webcam's snapshot URL. Relative URLs are served by the web
@@ -177,6 +290,7 @@ mod tests {
                 "display_status":{"progress":0.25,"message":null},
                 "extruder":{"temperature":209.8,"target":210.0},
                 "heater_bed":{"temperature":59.9,"target":60.0},
+                "gcode_move":{"speed_factor":1.2},
                 "virtual_sdcard":{"progress":0.24}}}}"#,
         )
         .unwrap();
@@ -186,6 +300,25 @@ mod tests {
         assert!((s.progress - 0.25).abs() < 1e-9);
         assert_eq!(s.hotend, (209.8, 210.0));
         assert_eq!(s.bed.1, 60.0);
+        assert!((s.speed_factor - 1.2).abs() < 1e-9);
+    }
+
+    #[test]
+    fn parses_history_and_queue() {
+        let h: Value = serde_json::from_str(
+            r#"{"result":{"count":2,"jobs":[{"filename":"a.gcode","status":"completed","print_duration":3120.0},{"filename":"b.gcode","status":"cancelled","print_duration":60}]}}"#,
+        )
+        .unwrap();
+        let jobs = parse_history(&h);
+        assert_eq!(jobs.len(), 2);
+        assert_eq!(jobs[1].status, "cancelled");
+        let q: Value = serde_json::from_str(
+            r#"{"result":{"queued_jobs":[{"filename":"c.gcode","job_id":"0000000066D99C90","time_added":1.0,"time_in_queue":2.0}],"queue_state":"ready"}}"#,
+        )
+        .unwrap();
+        let q = parse_queue(&q);
+        assert_eq!(q[0].id, "0000000066D99C90");
+        assert_eq!(q[0].filename, "c.gcode");
     }
 
     #[test]

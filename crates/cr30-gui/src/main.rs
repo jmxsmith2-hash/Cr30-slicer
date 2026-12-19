@@ -2,7 +2,12 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod calview;
+mod device;
 mod monitor;
+mod prepare;
+mod scene;
+mod theme;
 mod upload;
 mod viewer;
 

@@ -422,7 +422,7 @@ impl Gpu {
                 self.belt = upload(gl, self.belt.take(), lp, &d, &line_attrs);
             }
 
-            gl.clear_color(0.13, 0.14, 0.16, 1.0);
+            gl.clear_color(0.059, 0.067, 0.082, 1.0);
             gl.clear(glow::COLOR_BUFFER_BIT | glow::DEPTH_BUFFER_BIT);
             gl.enable(glow::DEPTH_TEST);
             gl.depth_func(glow::LEQUAL);
@@ -534,7 +534,7 @@ pub fn belt_vertices(width: f64, length: f64, gantry_h: f64, angle_deg: f64) -> 
             v.extend_from_slice(&[p[0] as f32, p[1] as f32, p[2] as f32, c[0], c[1], c[2], -1.0]);
         }
     };
-    let g = [0.32, 0.34, 0.38];
+    let g = [0.16, 0.18, 0.21];
     let y0 = -30.0;
     let y1 = length.max(250.0);
     let mut x = 0.0;
@@ -548,13 +548,13 @@ pub fn belt_vertices(width: f64, length: f64, gantry_h: f64, angle_deg: f64) -> 
         y += 10.0;
     }
     // belt edges
-    let e = [0.55, 0.58, 0.65];
+    let e = [0.36, 0.39, 0.45];
     line([0.0, y0, 0.0], [0.0, y1, 0.0], e);
     line([width, y0, 0.0], [width, y1, 0.0], e);
     // gantry plane at the start of the print (layers are parallel to it)
     let a = angle_deg.to_radians();
     let top = [-gantry_h * a.cos() / a.sin(), gantry_h];
-    let c = [0.35, 0.65, 1.0];
+    let c = [0.30, 0.61, 1.0];
     line([0.0, 0.0, 0.0], [0.0, top[0], top[1]], c);
     line([width, 0.0, 0.0], [width, top[0], top[1]], c);
     line([0.0, top[0], top[1]], [width, top[0], top[1]], c);

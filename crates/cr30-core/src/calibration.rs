@@ -60,6 +60,32 @@ pub struct Calibration {
     pub plate: Plate,
     /// What to print, what to look for and how to read the result.
     pub instructions: String,
+    /// The value each variant prints with, in print order (empty for the
+    /// belt test, which is measured instead).
+    pub values: Vec<f64>,
+}
+
+impl CalibrationKind {
+    /// One-line summary for a calibration screen.
+    pub fn summary(&self) -> &'static str {
+        match self {
+            CalibrationKind::Flow => "Seven slabs print side by side across the belt, each with a slightly different flow. Pick the one whose top is smooth, with no gaps and no ridges.",
+            CalibrationKind::PressureAdvance => "Thin-walled boxes print one after another down the belt, each with more pressure advance. Pick the box with the sharpest, most even corners.",
+            CalibrationKind::Temperature => "Arches print one after another down the belt, hottest first. Pick the coolest one that still has strong walls and a clean overhang.",
+            CalibrationKind::Retraction => "Pairs of pillars print down the belt, each pair with a longer retraction. Pick the shortest retraction that leaves no strings.",
+            CalibrationKind::BeltAngle => "A 40 mm square frame. Measure its two diagonals and its length along the belt, and the slicer works out your real gantry angle and belt scale.",
+        }
+    }
+    /// How a variant's value is shown.
+    pub fn format_value(&self, v: f64) -> String {
+        match self {
+            CalibrationKind::Flow => format!("{v:.2}"),
+            CalibrationKind::PressureAdvance => format!("{v:.3}"),
+            CalibrationKind::Temperature => format!("{v:.0}°"),
+            CalibrationKind::Retraction => format!("{v:.1} mm"),
+            CalibrationKind::BeltAngle => format!("{v:.2}"),
+        }
+    }
 }
 
 /// A box whose front and back faces lean back at the gantry angle, so it
@@ -125,6 +151,7 @@ pub fn build(kind: CalibrationKind, s: &Settings) -> Calibration {
     let bed = s.printer.bed_width;
     let mut plate = Plate::default();
     let mut text = String::new();
+    let mut values = Vec::new();
     match kind {
         CalibrationKind::Flow => {
             let f0 = s.material.flow_ratio;
@@ -138,6 +165,7 @@ pub fn build(kind: CalibrationKind, s: &Settings) -> Calibration {
                 let f = ((f0 + (k as f64 - 3.0) * 0.03) * 1000.0).round() / 1000.0;
                 let mut o = PlateObject::new(format!("Flow {f:.3}"), cuboid(x0 + k as f64 * (w + gap), 0.0, 0.0, [w, 24.0, 3.0]));
                 o.overrides.flow_ratio = Some(f);
+                values.push(f);
                 o.overrides.top_layers = Some(4);
                 plate.objects.push(o);
                 text += &format!(
@@ -161,6 +189,7 @@ pub fn build(kind: CalibrationKind, s: &Settings) -> Calibration {
             );
             for (k, (m, a)) in meshes.into_iter().zip(at).enumerate() {
                 let v = ((start + step * k as f64) * 10000.0).round() / 10000.0;
+                values.push(v);
                 let mut o = PlateObject::new(format!("PA {v:.3}"), m);
                 o.overrides.wall_count = Some(1);
                 o.overrides.infill_density = Some(0.0);
@@ -195,6 +224,7 @@ pub fn build(kind: CalibrationKind, s: &Settings) -> Calibration {
                      the gap (look for sagging and rough undersides):\n";
             for (k, (m, a)) in meshes.into_iter().zip(at).enumerate() {
                 let t = hi - 5.0 * k as f64;
+                values.push(t);
                 plate.objects.push(PlateObject::new(format!("{t:.0} °C"), m));
                 plate.changes.push(BeltChange { at: a, nozzle_temp: Some(t), label: format!("{t:.0} °C"), ..Default::default() });
                 text += &format!("  arch {}: {t:.0} °C\n", k + 1);
@@ -216,6 +246,7 @@ pub fn build(kind: CalibrationKind, s: &Settings) -> Calibration {
                      with a longer retraction. Look at the strings between the two pillars:\n";
             for (k, (m, a)) in meshes.into_iter().zip(at).enumerate() {
                 let r = 0.2 * (k + 1) as f64;
+                values.push(r);
                 plate.objects.push(PlateObject::new(format!("Retract {r:.1} mm"), m));
                 plate.changes.push(BeltChange { at: a, retract_length: Some(r), label: format!("retract {r:.1} mm"), ..Default::default() });
                 text += &format!("  pair {}: {r:.1} mm\n", k + 1);
@@ -244,7 +275,7 @@ pub fn build(kind: CalibrationKind, s: &Settings) -> Calibration {
                      the belt scale is.";
         }
     }
-    Calibration { plate, instructions: text }
+    Calibration { plate, instructions: text, values }
 }
 
 /// The real gantry angle, from the frame's diagonals (see [`CalibrationKind::BeltAngle`]).

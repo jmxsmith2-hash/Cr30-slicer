@@ -223,6 +223,55 @@ impl Mesh {
         self.translate(c);
     }
 
+    /// Rotation that puts the mesh's largest flat face down on the belt
+    /// (faces within ~2° of each other count as one face). None if the mesh
+    /// is already resting on it.
+    pub fn lay_flat_rotation(&self) -> Option<[[f64; 4]; 3]> {
+        let mut groups: Vec<([f64; 3], f64)> = Vec::new();
+        for t in &self.triangles {
+            let (a, b, c) = (self.vertices[t[0] as usize], self.vertices[t[1] as usize], self.vertices[t[2] as usize]);
+            let u = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+            let v = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+            let n = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
+            let l = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+            if l < 1e-12 {
+                continue;
+            }
+            let n = [n[0] / l, n[1] / l, n[2] / l];
+            match groups.iter_mut().find(|g| g.0[0] * n[0] + g.0[1] * n[1] + g.0[2] * n[2] > 0.9994) {
+                Some(g) => g.1 += l * 0.5,
+                None => {
+                    if groups.len() < 4096 {
+                        groups.push((n, l * 0.5))
+                    }
+                }
+            }
+        }
+        // Of the largest faces (within 1%), keep the one already facing most
+        // downwards, so a part that already sits right is left alone.
+        let best = groups.iter().map(|g| g.1).fold(0.0, f64::max);
+        let (n, _) = groups
+            .into_iter()
+            .filter(|g| g.1 >= best * 0.99)
+            .min_by(|a, b| a.0[2].partial_cmp(&b.0[2]).unwrap())?;
+        // Rotate n onto -Z (Rodrigues).
+        let target = [0.0, 0.0, -1.0];
+        let cos = n[0] * target[0] + n[1] * target[1] + n[2] * target[2];
+        if cos > 0.9994 {
+            return None;
+        }
+        let axis = [n[1] * target[2] - n[2] * target[1], n[2] * target[0] - n[0] * target[2], n[0] * target[1] - n[1] * target[0]];
+        let sl = (axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]).sqrt();
+        let k = if sl < 1e-9 { [1.0, 0.0, 0.0] } else { [axis[0] / sl, axis[1] / sl, axis[2] / sl] };
+        let (s, c) = (sl.min(1.0), cos);
+        let t = 1.0 - c;
+        Some([
+            [t * k[0] * k[0] + c, t * k[0] * k[1] - s * k[2], t * k[0] * k[2] + s * k[1], 0.0],
+            [t * k[0] * k[1] + s * k[2], t * k[1] * k[1] + c, t * k[1] * k[2] - s * k[0], 0.0],
+            [t * k[0] * k[2] - s * k[1], t * k[1] * k[2] + s * k[0], t * k[2] * k[2] + c, 0.0],
+        ])
+    }
+
     /// Put the mesh on the belt: lowest point at Z=0, front at Y=0, centred in X.
     pub fn place_on_belt(&mut self, bed_width: f64) {
         let b = self.bounds();
@@ -544,6 +593,20 @@ fn emit_object(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lay_flat_puts_the_big_face_down() {
+        // A slab standing on its thin edge.
+        let mut m = Mesh::cube([40.0, 20.0, 2.0]);
+        m.rotate(0, 90.0);
+        assert!(m.bounds().size()[2] > 19.0);
+        let r = m.lay_flat_rotation().expect("needs turning");
+        m.transform(&r);
+        let s = m.bounds().size();
+        assert!(s[2] < 2.5, "height {s:?}");
+        let flat = Mesh::cube([40.0, 20.0, 2.0]);
+        assert!(flat.lay_flat_rotation().is_none());
+    }
 
     #[test]
     fn cube_is_watertight() {

@@ -37,7 +37,8 @@ pub fn test_connection(host: &str) -> Result<String, String> {
 }
 
 /// Upload `gcode` as `filename`; optionally start printing it right away.
-pub fn upload(host: &str, filename: &str, gcode: &[u8], start_print: bool) -> Result<(), String> {
+/// Returns the name the file was saved under on the printer.
+pub fn upload(host: &str, filename: &str, gcode: &[u8], start_print: bool) -> Result<String, String> {
     let url = format!("{}/server/files/upload", base_url(host));
     let boundary = format!("----cr30slicer{:x}", std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -70,7 +71,7 @@ pub fn upload(host: &str, filename: &str, gcode: &[u8], start_print: bool) -> Re
         .header("Content-Type", &format!("multipart/form-data; boundary={boundary}"))
         .send(&body[..])
         .map_err(|e| format!("{url}: {e}"))?;
-    Ok(())
+    Ok(safe_name)
 }
 
 #[cfg(test)]
