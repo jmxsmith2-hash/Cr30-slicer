@@ -29,9 +29,12 @@ works in belt space from the start:
 - **3MF projects.** Save the plate (every object, its placement, its settings and its
   paint) plus your profile into one `.3mf`, and open it again later. Other slicers can
   open the models too.
-- **Variable-width walls (Arachne-style).** Walls are printed as loops only where two
-  lines fit side by side; thinner features and gaps get one centre line whose width
-  follows the part (found with a Delaunay/Voronoi medial axis), instead of overlapping
+- **Variable-width walls (Arachne-style).** Where a wall is thick enough, walls print at
+  their normal width with infill inside. Where it is thinner, the number of lines across
+  it follows its thickness and the thickness is shared evenly between them: every loop
+  moves and widens or narrows along its length, and an odd number of lines gets one
+  centre line along the medial axis (found with a Delaunay/Voronoi construction). Thin
+  ribs, tapers, text and walls around holes come out solid, with no gaps, overlapping
   loops or zig-zag gap fill.
 - **Bridges.** Unsupported solid areas are detected and printed as round strands in the
   direction that anchors best, with their own speed, flow and full fan.
@@ -158,9 +161,11 @@ file and starts printing it, so only run it with the printer idle).
 
 ## Limitations
 
-- Variable-width lines are used for thin walls, thin features and gaps. Ordinary
-  perimeters are still fixed-width loops (full Arachne also varies the width of every
-  loop as a wall narrows).
+- Variable-width walls follow Arachne's rules (line count from local thickness, width
+  shared evenly, extra lines only where the sides run nearly parallel) but are built by
+  reshaping offset loops rather than Arachne's full skeletal trapezoidation. Where the
+  line count changes, the end of a loop and the start of a centre line can overlap a
+  little.
 - Tree supports are generated layer by layer in belt space; they are not yet tuned on
   real prints, so check them in Preview, and use grid supports for heavy overhangs.
 - Painting is for supports only (no seam or multi-material painting yet).

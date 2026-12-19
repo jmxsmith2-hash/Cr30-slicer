@@ -93,6 +93,7 @@ impl ExtrusionPath {
     pub fn segment_width(&self, j: usize) -> f64 {
         match &self.widths {
             Some(w) if j + 1 < w.len() => 0.5 * (w[j] + w[j + 1]),
+            Some(w) if self.closed && j + 1 == w.len() && w.len() > 1 => 0.5 * (w[j] + w[0]),
             Some(w) if !w.is_empty() => w[w.len() - 1],
             _ => self.width,
         }

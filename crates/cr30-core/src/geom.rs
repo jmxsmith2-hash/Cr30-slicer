@@ -369,6 +369,31 @@ impl EdgeGrid {
         &self.shapes
     }
 
+    /// Distance from `p` along the unit vector `dir` to the first boundary
+    /// edge, if there is one within `max`.
+    pub fn ray_hit(&self, p: Point, dir: Point, max: f64) -> Option<f64> {
+        if self.edges.is_empty() {
+            return None;
+        }
+        let b = [p[0] + dir[0] * max, p[1] + dir[1] * max];
+        let (x0, x1, y0, y1) = self.cell_range(p, b);
+        let mut best: Option<f64> = None;
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                for &ei in &self.cells[y * self.nx + x] {
+                    let (c, d) = self.edges[ei as usize];
+                    if let Some(t) = seg_intersect_t(p, b, c, d) {
+                        let t = t * max;
+                        if t > 1e-9 && best.map_or(true, |bb| t < bb) {
+                            best = Some(t);
+                        }
+                    }
+                }
+            }
+        }
+        best
+    }
+
     /// Clip a polyline against the shapes, returning the inside pieces.
     pub fn clip_polyline(&self, line: &[Point]) -> Vec<Vec<Point>> {
         let mut out: Vec<Vec<Point>> = Vec::new();

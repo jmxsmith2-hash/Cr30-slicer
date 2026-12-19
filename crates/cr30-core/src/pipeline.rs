@@ -518,6 +518,40 @@ mod tests {
     }
 
     #[test]
+    fn thin_sections_are_filled_by_walls() {
+        // Walls too thin for infill: the variable-width lines alone should
+        // fill the section, with no infill squeezed in and no gaps.
+        for t in [1.0, 1.7, 2.3, 3.0] {
+            let mut m = Mesh::cube([t, 20.0, 10.0]);
+            m.place_on_belt(200.0);
+            let s = Settings::default();
+            let r = slice(&m, &s, &|_, _| {}).unwrap();
+            let mid = &r.layers[r.layers.len() / 2];
+            assert!(
+                !mid.paths.iter().any(|p| matches!(p.role, Role::SparseInfill | Role::SolidInfill | Role::TopSolid)),
+                "{t} mm wall should be all walls"
+            );
+            let mut bb = geom::BBox::empty();
+            let (mut vol, mut len) = (0.0, 0.0);
+            for p in &mid.paths {
+                let n = p.points.len();
+                let segs = if p.closed { n } else { n - 1 };
+                for j in 0..segs {
+                    let d = geom::dist(p.points[j], p.points[(j + 1) % n]);
+                    vol += d * p.segment_width(j);
+                    len += d;
+                }
+                for q in &p.points {
+                    bb.add(*q);
+                }
+            }
+            let wavg = vol / len;
+            let area = (bb.max[0] - bb.min[0] + wavg) * (bb.max[1] - bb.min[1] + wavg);
+            assert!((vol / area - 1.0).abs() < 0.1, "{t} mm wall: lines cover {vol:.2} of {area:.2} mm²");
+        }
+    }
+
+    #[test]
     fn objects_with_their_own_settings() {
         let mut plate = Plate::default();
         plate.objects.push(PlateObject::new("A", Mesh::cube([15.0, 15.0, 10.0])));

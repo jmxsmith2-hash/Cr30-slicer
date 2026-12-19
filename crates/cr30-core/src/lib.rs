@@ -13,6 +13,7 @@ pub mod project;
 pub mod settings;
 pub mod slice;
 pub mod support;
+pub mod walls;
 
 pub use mesh::Mesh;
 pub use pipeline::{slice, slice_plate, Plate, PlateObject, SliceResult};

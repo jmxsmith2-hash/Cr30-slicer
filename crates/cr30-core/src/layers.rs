@@ -3,11 +3,11 @@
 use crate::belt::BeltTransform;
 use crate::geom::{self, dist, EdgeGrid, Point, Shapes};
 use crate::infill;
-use crate::medial;
 use crate::paths::{order_nearest, ExtrusionPath, LayerPaths, Role};
 use crate::settings::{InfillPattern, ProcessSettings, SeamMode, Settings, SupportStyle, WallOrder};
 use crate::slice::LayerSlice;
 use crate::support::SupportLayer;
+use crate::walls;
 use std::f64::consts::{FRAC_PI_2, FRAC_PI_4};
 
 /// One object on the plate, sliced on the shared layer plan.
@@ -226,24 +226,6 @@ fn nearest_point_dist(pts: &[Point], p: Point) -> f64 {
     pts.iter().map(|q| dist(*q, p)).fold(f64::MAX, f64::min)
 }
 
-/// Centre lines of thin regions, each with its own width along its length.
-fn variable_width_lines(region: &Shapes, p: &ProcessSettings, w: f64, role: Role, initial: bool) -> Vec<ExtrusionPath> {
-    if region.is_empty() {
-        return Vec::new();
-    }
-    let sample = (w * 0.2).clamp(0.04, 0.1);
-    let lines = medial::medial_axis(region, sample);
-    let lines = medial::printable(lines, p.min_line_width.max(0.05), w * p.max_line_width_factor.max(1.0), w);
-    lines
-        .into_iter()
-        .map(|l| {
-            let mut e = ExtrusionPath::variable(role, l.points, l.widths);
-            e.initial = initial;
-            e
-        })
-        .collect()
-}
-
 fn rectilinear_gap_fill(all: &Shapes, w: f64, initial: bool) -> Vec<ExtrusionPath> {
     let mut gaps = Vec::new();
     for shape in all {
@@ -328,24 +310,14 @@ fn bridges(solid: &Shapes, fill_area: &Shapes, regions: &LayerRegions, s: &Setti
     (paths, geom::union_all(&covered))
 }
 
-fn build_island(obj: &ObjectLayers, seam_x: f64, i: usize, regions: &LayerRegions, island: Shapes) -> Island {
-    let s = &obj.s;
-    let p = &s.process;
-    let _ = seam_x;
-    let n_init = p.initial_layers.max(1) as i64;
-    let back = i as i64 - n_init;
-    let initial = if back < 0 {
-        true
-    } else {
-        let earlier = &obj.slices[back as usize].shapes;
-        let ov = geom::intersection(&island, earlier);
-        geom::shapes_area(&ov) < 0.02 * geom::shapes_area(&island)
-    };
-    let w = if initial { p.first_layer_width } else { p.line_width };
-    let wo = if initial { p.first_layer_width } else { p.outer_wall_width };
-    let variable = p.variable_width;
-
-    // --- walls ---
+/// Fixed-width walls: plain inward offsets, with straight-line gap fill.
+fn fixed_walls(
+    p: &ProcessSettings,
+    island: &Shapes,
+    w: f64,
+    wo: f64,
+    initial: bool,
+) -> (Vec<Vec<ExtrusionPath>>, Vec<ExtrusionPath>, Vec<ExtrusionPath>, Shapes) {
     let mut walls: Vec<Vec<ExtrusionPath>> = Vec::new();
     let mut gap_regions: Vec<Shapes> = Vec::new();
     let mut thin_regions: Vec<Shapes> = Vec::new();
@@ -353,14 +325,7 @@ fn build_island(obj: &ObjectLayers, seam_x: f64, i: usize, regions: &LayerRegion
     for k in 0..p.wall_count.max(1) as usize {
         let wk = if k == 0 { wo } else { w };
         let wanted = p.gap_fill || (k == 0 && p.thin_walls);
-        // A loop needs room for two lines side by side. Where the region is
-        // narrower than that, a loop would overlap itself; with variable
-        // width on, those parts get one centre line of the right width instead.
-        let centre = if variable && wanted {
-            geom::offset(&geom::offset(&edge, -wk * 0.98), wk * 0.48)
-        } else {
-            geom::offset(&edge, -wk / 2.0)
-        };
+        let centre = geom::offset(&edge, -wk / 2.0);
         if centre.is_empty() {
             if wanted {
                 if k == 0 { thin_regions.push(edge.clone()) } else { gap_regions.push(edge.clone()) }
@@ -392,22 +357,6 @@ fn build_island(obj: &ObjectLayers, seam_x: f64, i: usize, regions: &LayerRegion
                 wk,
             );
             path.initial = initial;
-            if k == 0 {
-                if let Some(g) = &regions.prev_grid {
-                    let pts = &path.points;
-                    let n = pts.len();
-                    let flags: Vec<bool> = (0..n)
-                        .map(|j| {
-                            let a = pts[j];
-                            let b = pts[(j + 1) % n];
-                            !g.contains([(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5])
-                        })
-                        .collect();
-                    if flags.iter().any(|f| *f) {
-                        path.overhang = Some(flags);
-                    }
-                }
-            }
             loops.push(path);
         }
         walls.push(loops);
@@ -416,33 +365,74 @@ fn build_island(obj: &ObjectLayers, seam_x: f64, i: usize, regions: &LayerRegion
             break;
         }
     }
-    // Necks inside the innermost wall too narrow for infill lines.
-    if p.gap_fill && variable && !edge.is_empty() {
-        let opened = geom::opening(&edge, w * 0.5);
-        let necks = geom::difference(&edge, &opened);
-        if !necks.is_empty() {
-            gap_regions.push(necks);
-        }
-        edge = opened;
-    }
-
     // --- thin walls and gap fill ---
-    let mut thin = Vec::new();
+    let thin = Vec::new();
     let mut gaps = Vec::new();
     if !thin_regions.is_empty() {
         let all = geom::union_all(&thin_regions);
-        if variable {
-            thin = variable_width_lines(&all, p, wo, Role::OuterWall, initial);
-        } else {
-            gaps.extend(rectilinear_gap_fill(&geom::opening(&all, w * 0.12), w, initial));
-        }
+        gaps.extend(rectilinear_gap_fill(&geom::opening(&all, w * 0.12), w, initial));
     }
     if !gap_regions.is_empty() {
         let all = geom::union_all(&gap_regions);
-        if variable {
-            gaps.extend(variable_width_lines(&all, p, w, Role::GapFill, initial));
-        } else {
-            gaps.extend(rectilinear_gap_fill(&geom::opening(&all, w * 0.12), w, initial));
+        gaps.extend(rectilinear_gap_fill(&geom::opening(&all, w * 0.12), w, initial));
+    }
+
+    (walls, thin, gaps, edge)
+}
+
+/// Flag the segments of an outer wall that hang out past the layer below.
+fn mark_overhangs(path: &mut ExtrusionPath, g: &EdgeGrid) {
+    let pts = &path.points;
+    let n = pts.len();
+    let flags: Vec<bool> = (0..n)
+        .map(|j| {
+            let a = pts[j];
+            let b = pts[(j + 1) % n];
+            !g.contains([(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5])
+        })
+        .collect();
+    path.overhang = if flags.iter().any(|f| *f) { Some(flags) } else { None };
+}
+
+fn build_island(obj: &ObjectLayers, seam_x: f64, i: usize, regions: &LayerRegions, island: Shapes) -> Island {
+    let s = &obj.s;
+    let p = &s.process;
+    let _ = seam_x;
+    let n_init = p.initial_layers.max(1) as i64;
+    let back = i as i64 - n_init;
+    let initial = if back < 0 {
+        true
+    } else {
+        let earlier = &obj.slices[back as usize].shapes;
+        let ov = geom::intersection(&island, earlier);
+        geom::shapes_area(&ov) < 0.02 * geom::shapes_area(&island)
+    };
+    let w = if initial { p.first_layer_width } else { p.line_width };
+    let wo = if initial { p.first_layer_width } else { p.outer_wall_width };
+    let variable = p.variable_width;
+
+    // --- walls ---
+    let (mut walls, thin, gaps, edge) = if variable {
+        let wl = walls::variable_walls(
+            &island,
+            &walls::WallParams {
+                count: p.wall_count.max(1) as usize,
+                w,
+                wo,
+                min_w: p.min_line_width.max(0.05),
+                max_w: w * p.max_line_width_factor.max(1.0),
+                thin_walls: p.thin_walls,
+                gap_fill: p.gap_fill,
+                initial,
+            },
+        );
+        (wl.loops, wl.thin, wl.centre, wl.inner)
+    } else {
+        fixed_walls(p, &island, w, wo, initial)
+    };
+    if let (Some(outer), Some(g)) = (walls.first_mut(), &regions.prev_grid) {
+        for path in outer.iter_mut() {
+            mark_overhangs(path, g);
         }
     }
 
@@ -621,5 +611,8 @@ fn set_seam(path: &mut ExtrusionPath, mode: SeamMode, pos: Point, seam_x: f64, l
     path.points.rotate_left(best);
     if let Some(o) = path.overhang.as_mut() {
         o.rotate_left(best);
+    }
+    if let Some(w) = path.widths.as_mut() {
+        w.rotate_left(best);
     }
 }

@@ -901,8 +901,11 @@ impl App {
                 num(ui, "Belt floor thickness", &mut s.process.belt_floor_thickness, 0.0..=5.0, 0.05, "mm");
                 ui.checkbox(&mut s.process.gap_fill, "Gap fill");
                 ui.checkbox(&mut s.process.thin_walls, "Thin walls");
-                ui.checkbox(&mut s.process.variable_width, "Variable line width (thin features & gaps)")
-                    .on_hover_text("Thin walls and gaps get one line of exactly the right width, like Arachne");
+                ui.checkbox(&mut s.process.variable_width, "Variable-width walls (Arachne-style)")
+                    .on_hover_text(
+                        "Where a wall is too thin for walls plus infill, the number of lines follows its \
+                         thickness and every line widens or narrows to fill it exactly",
+                    );
                 if s.process.variable_width {
                     num(ui, "  Narrowest line", &mut s.process.min_line_width, 0.05..=0.6, 0.01, "mm");
                     let mut f = s.process.max_line_width_factor * 100.0;

@@ -350,8 +350,10 @@ pub struct ProcessSettings {
     pub seam: SeamMode,
     pub gap_fill: bool,
     pub thin_walls: bool,
-    /// Fill gaps and thin features with variable-width lines that follow the
-    /// centre of the gap (instead of fixed-width zig-zags).
+    /// Arachne-style walls: in sections too thin for walls plus infill, the
+    /// line count follows the thickness and every line (loops included)
+    /// changes width to share it evenly. Off: fixed-width loops and zig-zag
+    /// gap fill.
     pub variable_width: bool,
     /// Narrowest line the variable-width code will print, mm.
     pub min_line_width: f64,
