@@ -13,11 +13,31 @@ works in belt space from the start:
 - **Belt-aware supports.** Overhangs are measured against the layer they are printed
   onto, but support columns drop *straight down* onto the belt, and they are printed
   before the part reaches them on the belt. Ceilings that run along the belt print
-  without support; only their floating leading edge is held up.
+  without support; only their floating leading edge is held up. Choose **grid** supports
+  (sturdy) or **tree** supports (branches that merge on the way to the belt and steer
+  around the part: less plastic, smaller scars).
+- **Painted supports.** Paint support **enforcers** and **blockers** on the model with a
+  brush. Enforced areas get support even with automatic supports off. Large triangles
+  are split under the brush so the paint stays where you put it.
 - **Belt-aware shells.** World-top and world-bottom surfaces (which appear as edges
   inside each tilted layer) get proper solid skins, plus a solid floor against the belt.
 - **Long parts and batch production.** The belt never ends: print parts longer than any
-  bed, or N copies one after another down the belt.
+  bed, or N copies of the whole plate one after another down the belt.
+- **Multiple objects, each with its own settings.** Put several models on the belt,
+  arrange them automatically, and override walls, top/bottom layers, infill, supports,
+  seam and ironing per object.
+- **3MF projects.** Save the plate (every object, its placement, its settings and its
+  paint) plus your profile into one `.3mf`, and open it again later. Other slicers can
+  open the models too.
+- **Variable-width walls (Arachne-style).** Walls are printed as loops only where two
+  lines fit side by side; thinner features and gaps get one centre line whose width
+  follows the part (found with a Delaunay/Voronoi medial axis), instead of overlapping
+  loops or zig-zag gap fill.
+- **Bridges.** Unsupported solid areas are detected and printed as round strands in the
+  direction that anchors best, with their own speed, flow and full fan.
+- **Adaptive layer height.** Thin layers where curves and slopes would show stair-steps,
+  thick layers where walls run along the layers. On a belt, layers are tilted, so this
+  is worked out against the tilted layer, not the world.
 - **Quality features.** Walls ordered Inner/Outer/Inner, gap fill and thin walls,
   aligned seams that prefer hidden concave corners, a seam gap and wipe, overhang
   slowdown, small-perimeter slowdown, a slower belt-contact band with extra flow for
@@ -25,13 +45,17 @@ works in belt space from the start:
 - **Speed features.** A volumetric flow limit (the hotend is never asked for more than
   it can melt), per-feature acceleration (`SET_VELOCITY_LIMIT` on Klipper, `M204` on
   Marlin), pressure advance, retraction skipped on travels that stay inside the part,
-  and a minimum layer time.
-- **Fast.** Multi-threaded. A 160,000-triangle torus slices in about 0.7 s, and a
-  90,000-triangle sphere in about 0.4 s (measured on a 4-core cloud machine).
-- **Desktop app.** 3D belt view, toolpath preview with layer sliders and a legend,
-  settings panels, PLA presets (0.12 detail / 0.20 standard / 0.28 speed), import and
-  export of TOML profiles, **Save G-code**, and **Send to Sonic Pad** (uploads over Wi-Fi
-  and can start the print).
+  a minimum layer time, and optional **arc fitting** (G2/G3) for smoother curves and
+  smaller files. Print times are estimated with Klipper's own cornering model.
+- **Materials.** PLA, Silk PLA, PETG, TPU 95A, ABS and ASA presets, each with its own
+  temperatures, flow limit, fan, pressure advance and retraction.
+- **Fast.** Multi-threaded. A 160,000-triangle torus slices in about 1.1 s, and a
+  90,000-triangle sphere in about 0.5 s (measured on a 4-core cloud machine).
+- **Desktop app.** 3D belt view with an object list, support painting, and a **solid
+  toolpath preview** that draws every line as a shaded bead at its real width and layer
+  height. Also: layer sliders, a legend, settings panels, presets
+  (0.12 detail / 0.20 standard / 0.28 speed), TOML profile import and export,
+  **Save G-code**, and **Send to Sonic Pad** (uploads over Wi-Fi and can start the print).
 
 ## Getting it on Windows
 
@@ -79,25 +103,43 @@ and advances the belt 3 mm.
 **Stock Marlin:** choose **Printer > Firmware > Marlin (stock)**, or use
 `profiles/cr30-marlin-pla-standard.toml`.
 
+**Arc fitting on Klipper:** if you turn on **Printer > Arc fitting**, add this to
+`printer.cfg` first:
+
+```ini
+[gcode_arcs]
+resolution: 0.1
+```
+
 ## Using the app
 
-1. **Open model...** (or drag an STL or 3MF onto the window). The model is placed on
-   the belt, centred, with its front at the nozzle.
-2. Rotate it if needed: long parts should lie along Y (along the belt). Red-tinted faces
-   point down, so check those with supports on.
-3. Choose a preset, adjust settings, and click **Slice**.
-4. **Preview**: drag the layer sliders (or use the Up/Down keys), and toggle feature
-   types in the legend.
-5. **Save G-code...** or **Send to Sonic Pad**. Enter the pad's IP address under
+1. **Open...** a model or project, **Add model...** for more (or drag files onto the
+   window). New models go on the belt behind the ones already there; **Arrange** packs
+   them across and along the belt.
+2. Click an object to select it. Move it, rotate it (long parts should lie along Y,
+   along the belt) and scale it in the **Plate** panel. Red-tinted faces point down,
+   so check those with supports on.
+3. Optional: tick **Settings for this object** to give it its own walls, infill and so
+   on. Use **Support painting** (Enforce / Block / Erase) to paint where supports must
+   or must not go; **Enforce all downward faces** paints every steep underside at once.
+4. Choose a process and material preset, adjust settings, and click **Slice**.
+5. **Preview**: drag the layer sliders (or use the Up/Down keys), toggle feature types
+   in the legend, and switch **Solid toolpaths** off if your graphics card is slow.
+6. **Save G-code...** or **Send to Sonic Pad**. Enter the pad's IP address under
    **Sonic Pad connection** first (it uses port 7125 unless you add one).
+   **Save project...** keeps everything for next time.
 
-Mouse controls: left-drag orbits, right-drag pans, scroll zooms, double-click frames the model.
+Mouse controls: left-drag orbits, right-drag pans, scroll zooms, click selects,
+double-click frames the plate. While painting: left-drag paints, right-drag orbits.
 
 ## Command line
 
 ```
 cr30-slice model.stl -o model.gcode --preset standard --infill 20 --supports --copies 5
-cr30-slice --dump-config > my-profile.toml      # edit, then:
+cr30-slice bracket.stl hinge.stl --tree --material petg --save-project plate.3mf
+cr30-slice figurine.stl --preset detail --adaptive --arcs
+cr30-slice plate.3mf                              # a saved project keeps its settings
+cr30-slice --dump-config > my-profile.toml        # edit, then:
 cr30-slice model.3mf -c my-profile.toml
 ```
 
@@ -105,7 +147,7 @@ cr30-slice model.3mf -c my-profile.toml
 
 | Path | What it is |
 |---|---|
-| `crates/cr30-core` | Slicing engine: mesh I/O, belt transform, slicing, walls, infill, supports, G-code |
+| `crates/cr30-core` | Slicing engine: mesh I/O, belt transform, (adaptive) slicing, variable-width walls, bridges, infill, grid/tree supports, G-code with arcs, 3MF projects |
 | `crates/cr30-gui` | Desktop app (egui + OpenGL), Moonraker upload |
 | `crates/cr30-cli` | `cr30-slice` command-line tool |
 | `profiles/` | Ready-made TOML profiles |
@@ -114,13 +156,11 @@ cr30-slice model.3mf -c my-profile.toml
 run `CR30_MOONRAKER=<ip> cargo test -p cr30-gui -- --ignored` (this uploads a tiny test
 file and starts printing it, so only run it with the printer idle).
 
-## Not done yet
+## Limitations
 
-These are planned but not built:
-
-- Arachne-style variable-width walls (gap fill covers some of this today).
-- Bridge detection with its own speed and flow.
-- Tree supports and support blockers or enforcers painted in the GUI.
-- Multiple objects with different settings, and 3MF export.
-- Arc fitting (G2/G3) and adaptive layer height.
-- Filament profiles beyond PLA.
+- Variable-width lines are used for thin walls, thin features and gaps. Ordinary
+  perimeters are still fixed-width loops (full Arachne also varies the width of every
+  loop as a wall narrows).
+- Tree supports are generated layer by layer in belt space; they are not yet tuned on
+  real prints, so check them in Preview, and use grid supports for heavy overhangs.
+- Painting is for supports only (no seam or multi-material painting yet).

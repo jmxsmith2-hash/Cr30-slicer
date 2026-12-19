@@ -264,6 +264,84 @@ impl Mesh {
         Mesh { vertices: v.to_vec(), triangles: t.to_vec() }
     }
 
+    /// Split every edge longer than `max_edge` until none is left (or the
+    /// mesh would pass `max_triangles`). Edges are split the same way in both
+    /// triangles that share them, so a watertight mesh stays watertight.
+    /// Returns the new mesh and, for each new triangle, the old one it came from.
+    pub fn subdivide(&self, max_edge: f64, max_triangles: usize) -> (Mesh, Vec<usize>) {
+        let mut verts = self.vertices.clone();
+        let mut tris = self.triangles.clone();
+        let mut parent: Vec<usize> = (0..tris.len()).collect();
+        let l2 = max_edge * max_edge;
+        let len2 = |v: &Vec<[f64; 3]>, a: u32, b: u32| {
+            let (p, q) = (v[a as usize], v[b as usize]);
+            (p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2) + (p[2] - q[2]).powi(2)
+        };
+        for _ in 0..24 {
+            let mut mids: HashMap<(u32, u32), u32> = HashMap::new();
+            for t in &tris {
+                for k in 0..3 {
+                    let (a, b) = (t[k], t[(k + 1) % 3]);
+                    let key = (a.min(b), a.max(b));
+                    if !mids.contains_key(&key) && len2(&verts, a, b) > l2 {
+                        let (p, q) = (verts[a as usize], verts[b as usize]);
+                        verts.push([(p[0] + q[0]) * 0.5, (p[1] + q[1]) * 0.5, (p[2] + q[2]) * 0.5]);
+                        mids.insert(key, (verts.len() - 1) as u32);
+                    }
+                }
+            }
+            if mids.is_empty() {
+                break;
+            }
+            let mut nt = Vec::with_capacity(tris.len() * 2);
+            let mut np = Vec::with_capacity(tris.len() * 2);
+            for (ti, t) in tris.iter().enumerate() {
+                let m = |k: usize| {
+                    let (a, b) = (t[k], t[(k + 1) % 3]);
+                    mids.get(&(a.min(b), a.max(b))).copied()
+                };
+                let ms = [m(0), m(1), m(2)];
+                let n = ms.iter().filter(|x| x.is_some()).count();
+                let [a, b, c] = *t;
+                let mut push = |x: [u32; 3]| {
+                    nt.push(x);
+                    np.push(parent[ti]);
+                };
+                match n {
+                    0 => push(*t),
+                    3 => {
+                        let (ab, bc, ca) = (ms[0].unwrap(), ms[1].unwrap(), ms[2].unwrap());
+                        push([a, ab, ca]);
+                        push([ab, b, bc]);
+                        push([ca, bc, c]);
+                        push([ab, bc, ca]);
+                    }
+                    _ => {
+                        // rotate so the first split edge starts at index r
+                        let r = (0..3).find(|&k| ms[k].is_some() && (n == 1 || ms[(k + 1) % 3].is_some())).unwrap();
+                        let v = [t[r], t[(r + 1) % 3], t[(r + 2) % 3]];
+                        let m0 = ms[r].unwrap();
+                        if n == 1 {
+                            push([v[0], m0, v[2]]);
+                            push([m0, v[1], v[2]]);
+                        } else {
+                            let m1 = ms[(r + 1) % 3].unwrap();
+                            push([m0, v[1], m1]);
+                            push([v[0], m0, m1]);
+                            push([v[0], m1, v[2]]);
+                        }
+                    }
+                }
+            }
+            tris = nt;
+            parent = np;
+            if tris.len() > max_triangles {
+                break;
+            }
+        }
+        (Mesh { vertices: verts, triangles: tris }, parent)
+    }
+
     /// Upright cylinder with its base centred on the origin.
     pub fn cylinder(r: f64, h: f64, segments: usize) -> Mesh {
         let n = segments.max(3);
@@ -494,6 +572,25 @@ mod tests {
         assert!(vol(&Mesh::cylinder(5.0, 10.0, 64)) > 700.0);
         assert!(vol(&Mesh::sphere(5.0, 32)) > 450.0);
         assert!(vol(&Mesh::cube([1.0, 1.0, 1.0])) > 0.99);
+    }
+
+    #[test]
+    fn subdivide_stays_watertight() {
+        let c = Mesh::cube([10.0, 10.0, 10.0]);
+        let (m, parent) = c.subdivide(1.0, 1_000_000);
+        assert_eq!(m.open_edges(), 0);
+        assert_eq!(parent.len(), m.triangles.len());
+        assert!(m.triangles.len() > 1000);
+        for t in &m.triangles {
+            for k in 0..3 {
+                let (p, q) = (m.vertices[t[k] as usize], m.vertices[t[(k + 1) % 3] as usize]);
+                let d = ((p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2) + (p[2] - q[2]).powi(2)).sqrt();
+                assert!(d <= 1.0 + 1e-9, "edge {d}");
+            }
+        }
+        // same shape: slicing area unchanged
+        let b = m.bounds();
+        assert_eq!(b.size(), [10.0, 10.0, 10.0]);
     }
 
     #[test]

@@ -56,6 +56,8 @@ fn look_at(eye: [f32; 3], target: [f32; 3], up: [f32; 3]) -> Mat4 {
     ]
 }
 
+const FOVY: f32 = 0.75;
+
 #[derive(Clone, Copy, Debug)]
 pub struct Camera {
     pub target: [f32; 3],
@@ -84,8 +86,23 @@ impl Camera {
     pub fn matrices(&self, aspect: f32) -> (Mat4, [f32; 3]) {
         let eye = self.eye();
         let v = look_at(eye, self.target, [0.0, 0.0, 1.0]);
-        let p = perspective(0.75, aspect, (self.dist * 0.01).max(0.5), self.dist * 20.0 + 2000.0);
+        let p = perspective(FOVY, aspect, (self.dist * 0.01).max(0.5), self.dist * 20.0 + 2000.0);
         (mul(&p, &v), eye)
+    }
+
+    /// World-space ray through a point of the view (ndc in -1..1, y up).
+    pub fn ray(&self, ndc: [f32; 2], aspect: f32) -> ([f32; 3], [f32; 3]) {
+        let eye = self.eye();
+        let f = norm(sub(self.target, eye));
+        let s = norm(cross(f, [0.0, 0.0, 1.0]));
+        let u = cross(s, f);
+        let th = (FOVY * 0.5).tan();
+        let d = [
+            f[0] + s[0] * ndc[0] * th * aspect + u[0] * ndc[1] * th,
+            f[1] + s[1] * ndc[0] * th * aspect + u[1] * ndc[1] * th,
+            f[2] + s[2] * ndc[0] * th * aspect + u[2] * ndc[1] * th,
+        ];
+        (eye, norm(d))
     }
 
     pub fn orbit(&mut self, dx: f32, dy: f32) {
@@ -124,25 +141,33 @@ pub struct DrawParams {
     pub show_mesh: bool,
     pub mesh_alpha: f32,
     pub show_paths: bool,
+    /// Layer normal in world space (ribbon height direction).
+    pub layer_normal: [f32; 3],
 }
 
 struct Buffer {
     vao: glow::VertexArray,
     vbo: glow::Buffer,
     count: i32,
+    /// Instanced: `count` instances of 12 vertices.
+    instanced: bool,
 }
 
 #[derive(Default)]
 pub struct Gpu {
     mesh_prog: Option<glow::Program>,
     line_prog: Option<glow::Program>,
+    ribbon_prog: Option<glow::Program>,
     mesh: Option<Buffer>,
     paths: Option<Buffer>,
     belt: Option<Buffer>,
     pub pending_mesh: Option<Vec<f32>>,
-    pub pending_paths: Option<Vec<f32>>,
+    /// Line vertices [pos col layer] or ribbon instances [a b w h col layer].
+    pub pending_paths: Option<(Vec<f32>, bool)>,
     pub pending_belt: Option<Vec<f32>>,
     pub error: Option<String>,
+    /// Set when the solid-toolpath shader is unavailable.
+    pub ribbon_error: Option<String>,
 }
 
 pub type SharedGpu = Arc<Mutex<Gpu>>;
@@ -150,12 +175,15 @@ pub type SharedGpu = Arc<Mutex<Gpu>>;
 const MESH_VS: &str = r#"
 in vec3 a_pos;
 in vec3 a_nrm;
+in vec4 a_col;
 uniform mat4 u_mvp;
 out vec3 v_nrm;
 out vec3 v_pos;
+out vec4 v_col;
 void main() {
     v_nrm = a_nrm;
     v_pos = a_pos;
+    v_col = a_col;
     gl_Position = u_mvp * vec4(a_pos, 1.0);
 }
 "#;
@@ -163,6 +191,7 @@ void main() {
 const MESH_FS: &str = r#"
 in vec3 v_nrm;
 in vec3 v_pos;
+in vec4 v_col;
 uniform vec3 u_eye;
 uniform float u_alpha;
 out vec4 o_col;
@@ -170,9 +199,9 @@ void main() {
     vec3 n = normalize(v_nrm);
     vec3 l = normalize(u_eye - v_pos);
     float d = abs(dot(n, l));
-    vec3 base = vec3(0.95, 0.55, 0.2);
-    // overhang tint: faces pointing down towards the belt
-    if (n.z < -0.7) base = mix(base, vec3(0.85, 0.2, 0.2), 0.5);
+    vec3 base = v_col.rgb;
+    // overhang tint (unpainted faces only): faces pointing down towards the belt
+    if (v_col.a > 0.5 && n.z < -0.7) base = mix(base, vec3(0.85, 0.2, 0.2), 0.5);
     vec3 c = base * (0.3 + 0.7 * d) + vec3(0.15) * pow(d, 24.0);
     o_col = vec4(c, u_alpha);
 }
@@ -202,6 +231,72 @@ out vec4 o_col;
 void main() {
     if (v_keep < 0.5) discard;
     o_col = vec4(v_col, 1.0);
+}
+"#;
+
+const RIBBON_VS: &str = r#"
+in vec3 a_a;
+in vec3 a_b;
+in vec2 a_wh;
+in vec3 a_col;
+in float a_layer;
+uniform mat4 u_mvp;
+uniform vec3 u_ln;
+uniform float u_lo;
+uniform float u_hi;
+out vec3 v_col;
+out vec3 v_pos;
+out vec3 v_side;
+out float v_s;
+out float v_q;
+out float v_keep;
+void main() {
+    int vid = gl_VertexID;
+    int q = vid / 6;
+    int k = vid - q * 6;
+    float t = (k == 1 || k == 2 || k == 4) ? 1.0 : 0.0;
+    float s = (k == 2 || k == 4 || k == 5) ? 1.0 : -1.0;
+    vec3 d = a_b - a_a;
+    float dl = max(length(d), 1e-6);
+    vec3 dn = d / dl;
+    vec3 side = cross(dn, u_ln);
+    float sl = length(side);
+    side = sl > 1e-6 ? side / sl : vec3(1.0, 0.0, 0.0);
+    // overlap the ends a little so corners close
+    float ext = min(a_wh.x * 0.5, dl);
+    vec3 p = mix(a_a - dn * ext * 0.5, a_b + dn * ext * 0.5, t);
+    vec3 across = (q == 0) ? side * (a_wh.x * 0.5) : u_ln * (a_wh.y * 0.5);
+    p += s * across;
+    v_keep = (a_layer >= u_lo - 0.5 && a_layer <= u_hi + 0.5) ? 1.0 : 0.0;
+    float top = (a_layer > u_hi - 0.5) ? 1.0 : 0.0;
+    v_col = mix(a_col * 0.85, min(a_col * 1.2 + 0.06, vec3(1.0)), top);
+    v_pos = p;
+    v_side = side;
+    v_s = s;
+    v_q = float(q);
+    gl_Position = u_mvp * vec4(p, 1.0);
+}
+"#;
+
+const RIBBON_FS: &str = r#"
+in vec3 v_col;
+in vec3 v_pos;
+in vec3 v_side;
+in float v_s;
+in float v_q;
+in float v_keep;
+uniform vec3 u_ln;
+uniform vec3 u_eye;
+out vec4 o_col;
+void main() {
+    if (v_keep < 0.5) discard;
+    // shade as a rounded bead: the normal turns across the width/height
+    float s = clamp(v_s, -1.0, 1.0);
+    float c = sqrt(max(0.0, 1.0 - s * s));
+    vec3 n = v_q < 0.5 ? normalize(u_ln * c + v_side * s) : normalize(v_side * c + u_ln * s);
+    vec3 l = normalize(u_eye - v_pos);
+    float d = abs(dot(n, l));
+    o_col = vec4(v_col * (0.3 + 0.7 * d) + vec3(0.10) * pow(d, 24.0), 1.0);
 }
 "#;
 
@@ -262,7 +357,26 @@ unsafe fn upload(
     }
     gl.bind_vertex_array(None);
     gl.bind_buffer(glow::ARRAY_BUFFER, None);
-    Some(Buffer { vao, vbo, count: data.len() as i32 / stride })
+    Some(Buffer { vao, vbo, count: data.len() as i32 / stride, instanced: false })
+}
+
+unsafe fn upload_instanced(
+    gl: &glow::Context,
+    old: Option<Buffer>,
+    prog: glow::Program,
+    data: &[f32],
+    attrs: &[(&str, i32)],
+) -> Option<Buffer> {
+    let mut b = upload(gl, old, prog, data, attrs)?;
+    gl.bind_vertex_array(Some(b.vao));
+    for (name, _) in attrs {
+        if let Some(loc) = gl.get_attrib_location(prog, name) {
+            gl.vertex_attrib_divisor(loc, 1);
+        }
+    }
+    gl.bind_vertex_array(None);
+    b.instanced = true;
+    Some(b)
 }
 
 impl Gpu {
@@ -279,15 +393,30 @@ impl Gpu {
                         return;
                     }
                 }
+                // Solid toolpaths need instancing (OpenGL 3.3 / ES 3); fall
+                // back to lines without it.
+                match compile(gl, RIBBON_VS, RIBBON_FS) {
+                    Ok(r) => self.ribbon_prog = Some(r),
+                    Err(e) => self.ribbon_error = Some(e),
+                }
             }
             let mp = self.mesh_prog.unwrap();
             let lp = self.line_prog.unwrap();
             if let Some(d) = self.pending_mesh.take() {
-                self.mesh = upload(gl, self.mesh.take(), mp, &d, &[("a_pos", 3), ("a_nrm", 3)]);
+                self.mesh = upload(gl, self.mesh.take(), mp, &d, &[("a_pos", 3), ("a_nrm", 3), ("a_col", 4)]);
             }
             let line_attrs = [("a_pos", 3), ("a_col", 3), ("a_layer", 1)];
-            if let Some(d) = self.pending_paths.take() {
-                self.paths = upload(gl, self.paths.take(), lp, &d, &line_attrs);
+            if let Some((d, ribbons)) = self.pending_paths.take() {
+                self.paths = match (ribbons, self.ribbon_prog) {
+                    (true, Some(rp)) => upload_instanced(
+                        gl,
+                        self.paths.take(),
+                        rp,
+                        &d,
+                        &[("a_a", 3), ("a_b", 3), ("a_wh", 2), ("a_col", 3), ("a_layer", 1)],
+                    ),
+                    _ => upload(gl, self.paths.take(), lp, &d, &line_attrs),
+                };
             }
             if let Some(d) = self.pending_belt.take() {
                 self.belt = upload(gl, self.belt.take(), lp, &d, &line_attrs);
@@ -309,8 +438,24 @@ impl Gpu {
             }
             if p.show_paths {
                 if let Some(b) = &self.paths {
-                    gl.bind_vertex_array(Some(b.vao));
-                    gl.draw_arrays(glow::LINES, 0, b.count);
+                    if b.instanced {
+                        if let Some(rp) = self.ribbon_prog {
+                            gl.use_program(Some(rp));
+                            let u = |n: &str| gl.get_uniform_location(rp, n);
+                            gl.uniform_matrix_4_f32_slice(u("u_mvp").as_ref(), false, &p.mvp);
+                            gl.uniform_1_f32(u("u_lo").as_ref(), p.layer_lo);
+                            gl.uniform_1_f32(u("u_hi").as_ref(), p.layer_hi);
+                            let ln = p.layer_normal;
+                            gl.uniform_3_f32(u("u_ln").as_ref(), ln[0], ln[1], ln[2]);
+                            gl.uniform_3_f32(u("u_eye").as_ref(), p.eye[0], p.eye[1], p.eye[2]);
+                            gl.bind_vertex_array(Some(b.vao));
+                            gl.draw_arrays_instanced(glow::TRIANGLES, 0, 12, b.count);
+                            gl.use_program(Some(lp));
+                        }
+                    } else {
+                        gl.bind_vertex_array(Some(b.vao));
+                        gl.draw_arrays(glow::LINES, 0, b.count);
+                    }
                 }
             }
 
@@ -337,10 +482,11 @@ impl Gpu {
     }
 }
 
-/// Flat-shaded triangle soup: [pos, normal] per vertex.
-pub fn mesh_vertices(m: &cr30_core::Mesh) -> Vec<f32> {
-    let mut v = Vec::with_capacity(m.triangles.len() * 18);
-    for t in &m.triangles {
+/// Flat-shaded triangle soup: [pos, normal, rgba] per vertex. `colour`
+/// gives each triangle's colour; alpha 1 = tint it when it faces down.
+pub fn mesh_vertices(m: &cr30_core::Mesh, colour: impl Fn(usize) -> [f32; 4], out: &mut Vec<f32>) {
+    out.reserve(m.triangles.len() * 30);
+    for (ti, t) in m.triangles.iter().enumerate() {
         let a = m.vertices[t[0] as usize];
         let b = m.vertices[t[1] as usize];
         let c = m.vertices[t[2] as usize];
@@ -349,11 +495,35 @@ pub fn mesh_vertices(m: &cr30_core::Mesh) -> Vec<f32> {
         let n = [u[1] * w[2] - u[2] * w[1], u[2] * w[0] - u[0] * w[2], u[0] * w[1] - u[1] * w[0]];
         let l = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt().max(1e-12);
         let n = [(n[0] / l) as f32, (n[1] / l) as f32, (n[2] / l) as f32];
+        let col = colour(ti);
         for p in [a, b, c] {
-            v.extend_from_slice(&[p[0] as f32, p[1] as f32, p[2] as f32, n[0], n[1], n[2]]);
+            out.extend_from_slice(&[p[0] as f32, p[1] as f32, p[2] as f32, n[0], n[1], n[2], col[0], col[1], col[2], col[3]]);
         }
     }
-    v
+}
+
+/// Ray / triangle intersection (Möller–Trumbore): distance along the ray.
+pub fn ray_triangle(o: [f64; 3], d: [f64; 3], a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> Option<f64> {
+    let e1 = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+    let e2 = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+    let p = [d[1] * e2[2] - d[2] * e2[1], d[2] * e2[0] - d[0] * e2[2], d[0] * e2[1] - d[1] * e2[0]];
+    let det = e1[0] * p[0] + e1[1] * p[1] + e1[2] * p[2];
+    if det.abs() < 1e-12 {
+        return None;
+    }
+    let inv = 1.0 / det;
+    let tv = [o[0] - a[0], o[1] - a[1], o[2] - a[2]];
+    let u = (tv[0] * p[0] + tv[1] * p[1] + tv[2] * p[2]) * inv;
+    if !(0.0..=1.0).contains(&u) {
+        return None;
+    }
+    let q = [tv[1] * e1[2] - tv[2] * e1[1], tv[2] * e1[0] - tv[0] * e1[2], tv[0] * e1[1] - tv[1] * e1[0]];
+    let v = (d[0] * q[0] + d[1] * q[1] + d[2] * q[2]) * inv;
+    if v < 0.0 || u + v > 1.0 {
+        return None;
+    }
+    let t = (e2[0] * q[0] + e2[1] * q[1] + e2[2] * q[2]) * inv;
+    (t > 1e-6).then_some(t)
 }
 
 /// Belt surface grid plus the 45° nozzle plane outline.
@@ -390,4 +560,24 @@ pub fn belt_vertices(width: f64, length: f64, gantry_h: f64, angle_deg: f64) -> 
     line([0.0, top[0], top[1]], [width, top[0], top[1]], c);
     line([0.0, 0.0, 0.0], [width, 0.0, 0.0], c);
     v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ray_hits_triangle() {
+        let t = ray_triangle([0.2, 0.2, 5.0], [0.0, 0.0, -1.0], [0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+        assert!((t.unwrap() - 5.0).abs() < 1e-9);
+        assert!(ray_triangle([2.0, 2.0, 5.0], [0.0, 0.0, -1.0], [0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]).is_none());
+    }
+
+    #[test]
+    fn centre_ray_points_at_target() {
+        let c = Camera::default();
+        let (o, d) = c.ray([0.0, 0.0], 1.5);
+        let to = norm(sub(c.target, o));
+        assert!(dot(d, to) > 0.9999);
+    }
 }
