@@ -12,9 +12,9 @@ path = "src/main.rs"
 cr30-core = { path = "../cr30-core" }
 eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "persistence"] }
 egui_glow = "0.38"
-glow = "0.18"
 rfd = "0.18"
-ureq = "3"
-serde = { version = "1", features = ["derive"] }
-toml = "1.2"
-directories = "6"
+ureq = { version = "3", default-features = false }
+
+# Windows needs nothing extra; Linux needs a windowing backend.
+[target.'cfg(target_os = "linux")'.dependencies]
+eframe = { version = "0.38", default-features = false, features = ["x11", "wayland"] }

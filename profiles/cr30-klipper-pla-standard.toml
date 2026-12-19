@@ -8,10 +8,10 @@ belt_direction = 1.0
 belt_scale = 1.0
 nozzle_diameter = 0.4
 filament_diameter = 1.75
-max_accel = 5000.0
+max_accel = 3000.0
 max_speed = 300.0
 travel_speed = 250.0
-travel_accel = 5000.0
+travel_accel = 3000.0
 square_corner_velocity = 5.0
 retract_length = 0.8
 retract_speed = 40.0
@@ -22,8 +22,9 @@ start_gcode = """
 ; --- CR-30 start (Klipper) ---
 M140 S{bed_temp}
 M104 S{first_layer_nozzle_temp}
-G28 X Y              ; home X and gantry. The belt (Z) has no real home.
-G92 Z0               ; belt position = 0 (needs homing_override / set_position_z in printer.cfg)
+G28                  ; homes X and the gantry; the belt (Z) is set to 0 by
+                     ; [homing_override] set_position_z: 0 in printer.cfg (see README)
+G92 Z0
 M190 S{bed_temp}
 M109 S{first_layer_nozzle_temp}
 G90
@@ -96,11 +97,11 @@ belt_contact_speed = 40.0
 overhang_speed = 30.0
 small_perimeter_speed = 50.0
 small_perimeter_threshold = 15.0
-outer_wall_accel = 2500.0
-inner_wall_accel = 4000.0
-infill_accel = 5000.0
-top_accel = 2000.0
-initial_layer_accel = 800.0
+outer_wall_accel = 1500.0
+inner_wall_accel = 2500.0
+infill_accel = 3000.0
+top_accel = 1500.0
+initial_layer_accel = 600.0
 support_enabled = false
 support_angle = 55.0
 support_density = 0.18

@@ -1,0 +1,115 @@
+[printer]
+name = "Creality CR-30 (Sonic Pad / Klipper)"
+firmware = "Klipper"
+bed_width = 200.0
+gantry_travel = 240.0
+gantry_angle = 45.0
+belt_direction = 1.0
+belt_scale = 1.0
+nozzle_diameter = 0.4
+filament_diameter = 1.75
+max_accel = 3000.0
+max_speed = 300.0
+travel_speed = 250.0
+travel_accel = 3000.0
+square_corner_velocity = 5.0
+retract_length = 0.8
+retract_speed = 40.0
+deretract_extra = 0.0
+retract_min_travel = 1.5
+wipe_distance = 1.0
+start_gcode = """
+; --- CR-30 start (Klipper) ---
+M140 S{bed_temp}
+M104 S{first_layer_nozzle_temp}
+G28                  ; homes X and the gantry; the belt (Z) is set to 0 by
+                     ; [homing_override] set_position_z: 0 in printer.cfg (see README)
+G92 Z0
+M190 S{bed_temp}
+M109 S{first_layer_nozzle_temp}
+G90
+M83
+G92 E0
+; purge line on the belt, across X, close to the belt surface
+G1 X5 Y0.3 F6000
+G1 X{purge_end_x} Y0.3 E12 F1200
+G1 Z3 F600           ; advance belt past the purge line
+G92 Z0
+"""
+end_gcode = """
+; --- end ---
+M104 S0
+M140 S0
+M106 S0
+G91
+G1 Y10 F3000         ; lift gantry away from the part
+G1 Z20 F1200         ; roll the finished part forward
+G90
+M84 X Y E
+"""
+moonraker_host = ""
+
+[material]
+name = "Generic PLA"
+nozzle_temp = 215.0
+first_layer_nozzle_temp = 220.0
+bed_temp = 60.0
+max_volumetric_flow = 11.0
+flow_ratio = 0.98
+density = 1.24
+cost_per_kg = 20.0
+pressure_advance = 0.045
+fan_min = 80.0
+fan_max = 100.0
+fan_off_first_layers = 1
+min_layer_time = 6.0
+min_print_speed = 15.0
+
+[process]
+name = "0.28mm Speed"
+layer_height = 0.28
+line_width = 0.5
+outer_wall_width = 0.45
+first_layer_width = 0.5
+wall_count = 2
+wall_order = "InnerOuterInner"
+top_layers = 4
+bottom_layers = 3
+belt_floor_thickness = 0.8
+infill_density = 0.12
+infill_pattern = "Grid"
+infill_wall_overlap = 0.15
+seam = "Aligned"
+gap_fill = true
+thin_walls = true
+initial_layers = 3
+belt_contact_band = 0.6
+belt_contact_flow = 1.05
+outer_wall_speed = 150.0
+inner_wall_speed = 220.0
+infill_speed = 260.0
+solid_infill_speed = 200.0
+top_speed = 120.0
+support_speed = 150.0
+gap_fill_speed = 80.0
+initial_layer_speed = 35.0
+belt_contact_speed = 40.0
+overhang_speed = 30.0
+small_perimeter_speed = 50.0
+small_perimeter_threshold = 15.0
+outer_wall_accel = 2000.0
+inner_wall_accel = 3000.0
+infill_accel = 3000.0
+top_accel = 1500.0
+initial_layer_accel = 600.0
+support_enabled = false
+support_angle = 55.0
+support_density = 0.18
+support_xy_gap = 0.6
+support_interface_layers = 2
+support_min_area = 1.0
+copies = 1
+copy_gap = 10.0
+ironing = false
+ironing_flow = 0.12
+ironing_speed = 40.0

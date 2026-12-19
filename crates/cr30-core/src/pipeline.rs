@@ -18,6 +18,11 @@ pub struct SliceResult {
     pub stats: Stats,
     pub warnings: Vec<String>,
     pub slice_ms: u128,
+    /// Absolute machine Z (belt position) of relative Z = 0, for mapping
+    /// toolpaths back into world space.
+    pub z_origin: f64,
+    /// Gantry angle used, degrees.
+    pub gantry_angle: f64,
 }
 
 pub type Progress<'a> = &'a (dyn Fn(f32, &str) + Sync);
@@ -104,6 +109,7 @@ pub fn slice(mesh: &Mesh, s: &Settings, progress: Progress) -> Result<SliceResul
                 || !supports[i].interface.is_empty()
         })
         .unwrap_or(0);
+    let z_origin = mm.z_min - lead as f64 * step + first as f64 * step;
     if first > 0 {
         slices.drain(..first);
         supports.drain(..first);
@@ -145,6 +151,8 @@ pub fn slice(mesh: &Mesh, s: &Settings, progress: Progress) -> Result<SliceResul
         stats: out.stats,
         warnings,
         slice_ms: t0.elapsed().as_millis(),
+        z_origin,
+        gantry_angle: s.printer.gantry_angle,
     })
 }
 
