@@ -26,10 +26,155 @@ impl MachineMesh {
     }
 }
 
+#[derive(Clone, Debug)]
 pub struct LayerSlice {
-    /// Belt position of this layer, relative to the start of the print.
+    /// Belt position of the layer's middle plane, relative to the start of the print.
     pub z: f64,
+    /// Thickness perpendicular to the layer, mm.
+    pub height: f64,
+    /// Belt advance of this layer (height / sin θ).
+    pub step: f64,
     pub shapes: Shapes,
+}
+
+/// One planned layer, in absolute machine Z.
+#[derive(Clone, Copy, Debug)]
+pub struct LayerPlan {
+    /// Bottom of the layer on the belt.
+    pub lo: f64,
+    pub step: f64,
+    pub height: f64,
+}
+
+impl LayerPlan {
+    pub fn mid(&self) -> f64 {
+        self.lo + self.step * 0.5
+    }
+}
+
+/// Uniform layers covering `z_min..z_max`, with `lead` extra layers before.
+pub fn plan_uniform(z_min: f64, z_max: f64, h: f64, t: &BeltTransform, lead: usize) -> Vec<LayerPlan> {
+    let step = t.belt_step(h);
+    let n = ((z_max - z_min) / step).ceil().max(1.0) as usize;
+    let z0 = z_min - lead as f64 * step;
+    (0..n + lead).map(|i| LayerPlan { lo: z0 + i as f64 * step, step, height: h }).collect()
+}
+
+/// Adaptive layer heights: thin layers where a sloped surface would show
+/// stair-steps, thick ones where walls run along the layers.
+///
+/// The stair-step (cusp) left by a layer of thickness `h` on a surface with
+/// unit normal `n` is about `h · |n · L|`, where `L` is the layer normal. On
+/// the belt `L` is tilted at the gantry angle, so world-flat tops and bottoms
+/// count as sloped surfaces too.
+pub fn plan_adaptive(
+    meshes: &[(&crate::mesh::Mesh, &MachineMesh)],
+    t: &BeltTransform,
+    min_h: f64,
+    max_h: f64,
+    cusp: f64,
+    lead_h: f64,
+    lead: usize,
+) -> Vec<LayerPlan> {
+    let min_h = min_h.max(0.02);
+    let max_h = max_h.max(min_h);
+    let z_min = meshes.iter().map(|(_, m)| m.z_min).fold(f64::MAX, f64::min);
+    let z_max = meshes.iter().map(|(_, m)| m.z_max).fold(f64::MIN, f64::max);
+    if !(z_max > z_min) {
+        return Vec::new();
+    }
+    const BIN: f64 = 0.02;
+    let nb = ((z_max - z_min) / BIN).ceil() as usize + 1;
+    let mut allow = vec![max_h; nb];
+    let l = t.layer_normal();
+    for (wm, mm) in meshes {
+        for tri in &wm.triangles {
+            let a = wm.vertices[tri[0] as usize];
+            let b = wm.vertices[tri[1] as usize];
+            let c = wm.vertices[tri[2] as usize];
+            let u = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+            let v = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+            let n = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
+            let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+            if len < 1e-12 {
+                continue;
+            }
+            let n = [n[0] / len, n[1] / len, n[2] / len];
+            // The face lying on the belt is flat by definition.
+            if n[2] < -0.999 && a[2].max(b[2]).max(c[2]) < 0.01 {
+                continue;
+            }
+            let d = (n[0] * l[0] + n[1] * l[1] + n[2] * l[2]).abs();
+            if d < 1e-3 {
+                continue;
+            }
+            let h = (cusp / d).clamp(min_h, max_h);
+            let zs = [
+                mm.vertices[tri[0] as usize][2],
+                mm.vertices[tri[1] as usize][2],
+                mm.vertices[tri[2] as usize][2],
+            ];
+            let lo = zs[0].min(zs[1]).min(zs[2]);
+            let hi = zs[0].max(zs[1]).max(zs[2]);
+            let b0 = ((lo - z_min) / BIN).floor().max(0.0) as usize;
+            let b1 = (((hi - z_min) / BIN).ceil() as usize).min(nb - 1);
+            for slot in &mut allow[b0..=b1] {
+                if h < *slot {
+                    *slot = h;
+                }
+            }
+        }
+    }
+    let min_over = |z0: f64, z1: f64| -> f64 {
+        let b0 = ((z0 - z_min) / BIN).floor().max(0.0) as usize;
+        let b1 = (((z1 - z_min) / BIN).ceil().max(0.0) as usize).min(nb - 1);
+        if b0 > b1 {
+            return max_h;
+        }
+        allow[b0..=b1].iter().cloned().fold(max_h, f64::min)
+    };
+    let mut out = Vec::new();
+    let lead_step = t.belt_step(lead_h);
+    for k in 0..lead {
+        out.push(LayerPlan {
+            lo: z_min - (lead - k) as f64 * lead_step,
+            step: lead_step,
+            height: lead_h,
+        });
+    }
+    let mut z = z_min;
+    let mut prev_h = max_h;
+    while z < z_max - 1e-9 {
+        // Grow at most 50% per layer so neighbouring layers stay similar.
+        let mut h = max_h.min(prev_h * 1.5).max(min_h);
+        for _ in 0..6 {
+            let a = min_over(z, z + t.belt_step(h)).max(min_h);
+            if a + 1e-9 < h {
+                h = a;
+            } else {
+                break;
+            }
+        }
+        let step = t.belt_step(h);
+        out.push(LayerPlan { lo: z, step, height: h });
+        prev_h = h;
+        z += step;
+    }
+    // Look-ahead smoothing: thin layers ramp down rather than jump.
+    let start = lead;
+    for i in (start..out.len().saturating_sub(1)).rev() {
+        let next = out[i + 1].height;
+        if out[i].height > next * 1.5 {
+            out[i].height = next * 1.5;
+        }
+    }
+    let mut z = z_min;
+    for p in out.iter_mut().skip(start) {
+        p.step = t.belt_step(p.height);
+        p.lo = z;
+        z += p.step;
+    }
+    out
 }
 
 /// Slice the mesh at planes `z_min + (i + 0.5) * step`.
@@ -43,40 +188,133 @@ pub fn slice_mesh_from(m: &MachineMesh, step: f64, lead: usize) -> Vec<LayerSlic
     if m.triangles.is_empty() || m.z_max <= m.z_min {
         return Vec::new();
     }
-    let n_layers = ((m.z_max - m.z_min) / step).ceil().max(1.0) as usize;
-    let plane = |i: usize| m.z_min + (i as f64 + 0.5) * step;
+    let n = ((m.z_max - m.z_min) / step).ceil().max(1.0) as usize;
     let z0 = m.z_min - lead as f64 * step;
+    let h = step; // callers of this helper only use z/shapes
+    let plan: Vec<LayerPlan> =
+        (0..n + lead).map(|i| LayerPlan { lo: z0 + i as f64 * step, step, height: h }).collect();
+    slice_plan(m, &plan)
+}
 
-    // Bucket triangles by the layers they span.
-    let mut buckets: Vec<Vec<u32>> = vec![Vec::new(); n_layers];
+/// Slice at the middle plane of every planned layer. Returned `z` values are
+/// relative to the bottom of the first planned layer.
+pub fn slice_plan(m: &MachineMesh, plan: &[LayerPlan]) -> Vec<LayerSlice> {
+    let z0 = plan.first().map(|p| p.lo).unwrap_or(0.0);
+    let mids: Vec<f64> = plan.iter().map(|p| p.mid()).collect();
+    let mut buckets: Vec<Vec<u32>> = vec![Vec::new(); plan.len()];
     for (ti, t) in m.triangles.iter().enumerate() {
         let zs = [m.vertices[t[0] as usize][2], m.vertices[t[1] as usize][2], m.vertices[t[2] as usize][2]];
         let lo = zs[0].min(zs[1]).min(zs[2]);
         let hi = zs[0].max(zs[1]).max(zs[2]);
-        let i0 = (((lo - m.z_min) / step - 0.5).ceil().max(0.0)) as usize;
-        let i1 = (((hi - m.z_min) / step - 0.5).floor()) as i64;
-        if i1 < 0 {
-            continue;
-        }
-        for i in i0..=(i1 as usize).min(n_layers - 1) {
-            buckets[i].push(ti as u32);
+        let i0 = mids.partition_point(|&z| z < lo);
+        let i1 = mids.partition_point(|&z| z <= hi);
+        for b in &mut buckets[i0..i1] {
+            b.push(ti as u32);
         }
     }
-
-    let leading = (0..lead).map(|i| LayerSlice { z: (i as f64 + 0.5) * step, shapes: Vec::new() });
-    let part: Vec<LayerSlice> = buckets
+    buckets
         .par_iter()
         .enumerate()
         .map(|(i, tris)| {
-            let z = plane(i);
-            let contours = slice_plane(m, tris, z);
-            let contours: Vec<Contour> =
-                contours.iter().map(|c| geom::simplify_closed(c, geom::RESOLUTION)).collect();
-            let shapes = geom::from_contours(&contours, FillRule::NonZero);
-            LayerSlice { z: z - z0, shapes }
+            let z = mids[i];
+            let shapes = if tris.is_empty() {
+                Vec::new()
+            } else {
+                let contours = slice_plane(m, tris, z);
+                let contours: Vec<Contour> =
+                    contours.iter().map(|c| geom::simplify_closed(c, geom::RESOLUTION)).collect();
+                geom::from_contours(&contours, FillRule::NonZero)
+            };
+            LayerSlice { z: z - z0, height: plan[i].height, step: plan[i].step, shapes }
         })
-        .collect();
-    leading.chain(part).collect()
+        .collect()
+}
+
+/// Project the triangles tagged `tag` into every layer they pass through,
+/// thickened to `width`. Used for painted support enforcers / blockers.
+pub fn paint_regions(m: &MachineMesh, paint: &[u8], tag: u8, plan: &[LayerPlan], width: f64) -> Vec<Shapes> {
+    let mut per_layer: Vec<Vec<Contour>> = vec![Vec::new(); plan.len()];
+    let los: Vec<f64> = plan.iter().map(|p| p.lo).collect();
+    let mut any = false;
+    for (ti, t) in m.triangles.iter().enumerate() {
+        if paint.get(ti).copied() != Some(tag) {
+            continue;
+        }
+        any = true;
+        let tri = [m.vertices[t[0] as usize], m.vertices[t[1] as usize], m.vertices[t[2] as usize]];
+        let lo = tri[0][2].min(tri[1][2]).min(tri[2][2]);
+        let hi = tri[0][2].max(tri[1][2]).max(tri[2][2]);
+        let i0 = los.partition_point(|&z| z <= lo).saturating_sub(1);
+        let i1 = los.partition_point(|&z| z < hi);
+        for i in i0..i1.min(plan.len()) {
+            let p = &plan[i];
+            let poly = clip_slab(&tri, p.lo, p.lo + p.step);
+            if poly.len() < 2 {
+                continue;
+            }
+            let pts: Vec<Point> = poly.iter().map(|v| [v[0], v[1]]).collect();
+            let mut c = pts.clone();
+            if c.len() >= 3 && geom::signed_area(&c).abs() > 1e-6 {
+                if geom::signed_area(&c) < 0.0 {
+                    c.reverse();
+                }
+                per_layer[i].push(c);
+            }
+            // Strokes along the edges keep near-vertical faces (zero area
+            // when projected) visible.
+            for k in 0..pts.len() {
+                let a = pts[k];
+                let b = pts[(k + 1) % pts.len()];
+                per_layer[i].push(stroke(a, b, width * 0.5));
+            }
+        }
+    }
+    if !any {
+        return vec![Vec::new(); plan.len()];
+    }
+    per_layer
+        .into_par_iter()
+        .map(|cs| if cs.is_empty() { Vec::new() } else { geom::from_contours(&cs, FillRule::NonZero) })
+        .collect()
+}
+
+fn stroke(a: Point, b: Point, r: f64) -> Contour {
+    let d = geom::dist(a, b);
+    let (ux, uy) = if d < 1e-9 { (1.0, 0.0) } else { ((b[0] - a[0]) / d, (b[1] - a[1]) / d) };
+    let (nx, ny) = (-uy * r, ux * r);
+    let (ex, ey) = (ux * r, uy * r);
+    vec![
+        [a[0] - ex - nx, a[1] - ey - ny],
+        [b[0] + ex - nx, b[1] + ey - ny],
+        [b[0] + ex + nx, b[1] + ey + ny],
+        [a[0] - ex + nx, a[1] - ey + ny],
+    ]
+}
+
+/// Clip a 3D triangle to `lo <= z <= hi` (Sutherland–Hodgman).
+fn clip_slab(tri: &[[f64; 3]; 3], lo: f64, hi: f64) -> Vec<[f64; 3]> {
+    let mut poly: Vec<[f64; 3]> = tri.to_vec();
+    for (plane, keep_above) in [(lo, true), (hi, false)] {
+        let inside = |v: &[f64; 3]| if keep_above { v[2] >= plane } else { v[2] <= plane };
+        let mut out = Vec::new();
+        for k in 0..poly.len() {
+            let a = poly[k];
+            let b = poly[(k + 1) % poly.len()];
+            let (ia, ib) = (inside(&a), inside(&b));
+            if ia {
+                out.push(a);
+            }
+            if ia != ib {
+                let t = (plane - a[2]) / (b[2] - a[2]);
+                out.push([a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, plane]);
+            }
+        }
+        poly = out;
+        if poly.is_empty() {
+            break;
+        }
+    }
+    poly
 }
 
 fn slice_plane(m: &MachineMesh, tris: &[u32], z: f64) -> Vec<Contour> {

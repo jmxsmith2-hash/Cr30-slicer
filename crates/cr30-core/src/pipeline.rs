@@ -2,12 +2,13 @@
 
 use crate::belt::BeltTransform;
 use crate::gcode::{self, Stats};
-use crate::layers::{build_layer, LayerCtx};
+use crate::geom::{self, Shapes};
+use crate::layers::{build_layer, LayerCtx, ObjectLayers};
 use crate::mesh::Mesh;
 use crate::paths::LayerPaths;
-use crate::settings::Settings;
-use crate::slice::{slice_mesh_from, LayerSlice, MachineMesh};
-use crate::support;
+use crate::settings::{ObjectOverrides, Settings};
+use crate::slice::{paint_regions, plan_adaptive, plan_uniform, slice_plan, LayerPlan, LayerSlice, MachineMesh};
+use crate::support::{self, SupportLayer};
 use rayon::prelude::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
@@ -26,6 +27,104 @@ pub struct SliceResult {
 }
 
 pub type Progress<'a> = &'a (dyn Fn(f32, &str) + Sync);
+
+/// Paint tags for support painting, one per triangle.
+pub const PAINT_NONE: u8 = 0;
+pub const PAINT_ENFORCE: u8 = 1;
+pub const PAINT_BLOCK: u8 = 2;
+
+/// One object on the belt, already placed in world coordinates.
+#[derive(Clone, Debug, Default)]
+pub struct PlateObject {
+    pub name: String,
+    pub mesh: Mesh,
+    pub overrides: ObjectOverrides,
+    /// Support paint per triangle ([`PAINT_ENFORCE`] / [`PAINT_BLOCK`]); may be empty.
+    pub paint: Vec<u8>,
+}
+
+impl PlateObject {
+    pub fn new(name: impl Into<String>, mesh: Mesh) -> Self {
+        PlateObject { name: name.into(), mesh, overrides: Default::default(), paint: Vec::new() }
+    }
+
+    pub fn has_paint(&self, tag: u8) -> bool {
+        self.paint.iter().any(|&p| p == tag)
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Plate {
+    pub objects: Vec<PlateObject>,
+}
+
+impl Plate {
+    pub fn single(mesh: Mesh) -> Self {
+        Plate { objects: vec![PlateObject::new("Object", mesh)] }
+    }
+
+    pub fn bounds(&self) -> Option<crate::mesh::Aabb> {
+        let mut it = self.objects.iter().filter(|o| !o.mesh.triangles.is_empty());
+        let mut b = it.next()?.mesh.bounds();
+        for o in it {
+            let c = o.mesh.bounds();
+            for k in 0..3 {
+                b.min[k] = b.min[k].min(c.min[k]);
+                b.max[k] = b.max[k].max(c.max[k]);
+            }
+        }
+        Some(b)
+    }
+
+    /// Pack objects in rows across the belt; rows follow each other along it.
+    pub fn arrange(&mut self, bed_width: f64, gap: f64) {
+        let sizes: Vec<[f64; 3]> = self.objects.iter().map(|o| o.mesh.bounds().size()).collect();
+        let mut rows: Vec<Vec<usize>> = Vec::new();
+        let mut x = 0.0;
+        for (k, sz) in sizes.iter().enumerate() {
+            if rows.is_empty() || (x + sz[0] > bed_width && !rows.last().unwrap().is_empty()) {
+                rows.push(Vec::new());
+                x = 0.0;
+            }
+            rows.last_mut().unwrap().push(k);
+            x += sz[0] + gap;
+        }
+        let mut y = 0.0;
+        for row in rows {
+            let width: f64 = row.iter().map(|&k| sizes[k][0]).sum::<f64>() + gap * (row.len() as f64 - 1.0);
+            let mut x = ((bed_width - width) * 0.5).max(0.0);
+            let mut len: f64 = 0.0;
+            for &k in &row {
+                let b = self.objects[k].mesh.bounds();
+                self.objects[k].mesh.translate([x - b.min[0], y - b.min[1], -b.min[2]]);
+                x += sizes[k][0] + gap;
+                len = len.max(sizes[k][1]);
+            }
+            y += len + gap;
+        }
+    }
+
+    /// The plate repeated `copies` times along the belt.
+    pub fn with_copies(&self, copies: u32, gap: f64) -> Plate {
+        if copies <= 1 {
+            return self.clone();
+        }
+        let Some(b) = self.bounds() else { return self.clone() };
+        let len = b.size()[1];
+        let mut out = Plate::default();
+        for k in 0..copies {
+            for o in &self.objects {
+                let mut c = o.clone();
+                c.mesh.translate([0.0, k as f64 * (len + gap), 0.0]);
+                if copies > 1 {
+                    c.name = format!("{} #{}", o.name, k + 1);
+                }
+                out.objects.push(c);
+            }
+        }
+        out
+    }
+}
 
 /// Lay out `copies` of the part one after another along the belt.
 pub fn arrange_copies(mesh: &Mesh, copies: u32, gap: f64) -> Mesh {
@@ -66,30 +165,79 @@ pub fn check_fits(mesh: &Mesh, s: &Settings) -> Vec<String> {
     w
 }
 
+/// Slice a single mesh (with the profile's copies along the belt).
 pub fn slice(mesh: &Mesh, s: &Settings, progress: Progress) -> Result<SliceResult, String> {
+    slice_plate(&Plate::single(mesh.clone()), s, progress)
+}
+
+pub fn slice_plate(plate: &Plate, s: &Settings, progress: Progress) -> Result<SliceResult, String> {
     let t0 = Instant::now();
-    if mesh.triangles.is_empty() {
+    let plate = plate.with_copies(s.process.copies, s.process.copy_gap);
+    let objects: Vec<&PlateObject> = plate.objects.iter().filter(|o| !o.mesh.triangles.is_empty()).collect();
+    if objects.is_empty() {
         return Err("No model loaded".into());
     }
     let t = BeltTransform::new(s.printer.gantry_angle);
-    let full = arrange_copies(mesh, s.process.copies, s.process.copy_gap);
-    let mut warnings = check_fits(&full, s);
+    let mut warnings = Vec::new();
+    for o in &objects {
+        for w in check_fits(&o.mesh, s) {
+            warnings.push(if objects.len() > 1 { format!("{}: {w}", o.name) } else { w });
+        }
+    }
+    if s.material.needs_enclosure() {
+        warnings.push(format!(
+            "{} warps and cracks in open air; print it inside an enclosure.",
+            s.material.filament_type
+        ));
+    }
+    // Overlapping objects would print on top of each other.
+    for a in 0..objects.len() {
+        for b in a + 1..objects.len() {
+            let (p, q) = (objects[a].mesh.bounds(), objects[b].mesh.bounds());
+            if (0..3).all(|k| p.min[k] < q.max[k] - 0.01 && q.min[k] < p.max[k] - 0.01) {
+                warnings.push(format!("{} and {} overlap. Use Arrange to space them out.", objects[a].name, objects[b].name));
+            }
+        }
+    }
 
     progress(0.02, "Transforming to belt space");
-    let mm = MachineMesh::new(&full, &t);
-    progress(0.05, "Slicing");
-    let step = t.belt_step(s.process.layer_height);
+    let obj_settings: Vec<Settings> = objects.iter().map(|o| s.with_overrides(&o.overrides)).collect();
+    let machine: Vec<MachineMesh> = objects.par_iter().map(|o| MachineMesh::new(&o.mesh, &t)).collect();
+    let wants_support: Vec<bool> = objects
+        .iter()
+        .zip(&obj_settings)
+        .map(|(o, os)| os.process.support_enabled || o.has_paint(PAINT_ENFORCE))
+        .collect();
+    let any_support = wants_support.iter().any(|w| *w);
+
+    progress(0.05, "Planning layers");
+    let p = &s.process;
     // On a belt, a support column under a point at height z is printed
     // z·cot θ of belt travel *before* that point, so supports may need layers
     // ahead of the part's first layer.
-    let lead = if s.process.support_enabled {
-        let max_z = full.bounds().max[2];
-        (max_z * t.cos / t.sin / step).ceil() as usize + 1
+    let max_z = plate.bounds().map(|b| b.max[2]).unwrap_or(0.0);
+    let lead = if any_support {
+        (max_z * t.cos / t.sin / t.belt_step(p.layer_height)).ceil() as usize + 1
     } else {
         0
     };
-    let mut slices: Vec<LayerSlice> = slice_mesh_from(&mm, step, lead);
-    if slices.iter().all(|l| l.shapes.is_empty()) {
+    let z_min = machine.iter().map(|m| m.z_min).fold(f64::MAX, f64::min);
+    let z_max = machine.iter().map(|m| m.z_max).fold(f64::MIN, f64::max);
+    let plan: Vec<LayerPlan> = if p.adaptive_layers {
+        let pairs: Vec<(&Mesh, &MachineMesh)> = objects.iter().map(|o| &o.mesh).zip(machine.iter()).collect();
+        plan_adaptive(
+            &pairs,
+            &t,
+            p.adaptive_min_height,
+            p.adaptive_max_height,
+            p.adaptive_max_cusp,
+            p.layer_height,
+            lead,
+        )
+    } else {
+        plan_uniform(z_min, z_max, p.layer_height, &t, lead)
+    };
+    if plan.is_empty() {
         return Err("Slicing produced no layers. Is the model watertight and on the belt?".into());
     }
 
@@ -98,33 +246,87 @@ pub fn slice(mesh: &Mesh, s: &Settings, progress: Progress) -> Result<SliceResul
             eprintln!("[{:>7.1} ms] {label}", t0.elapsed().as_secs_f64() * 1000.0);
         }
     };
-    tm("sliced");
-    progress(0.2, "Generating supports");
-    let mut supports = support::generate(&slices, s, &t);
-    // Drop leading layers that ended up with nothing to print.
-    let first = (0..slices.len())
-        .find(|&i| {
-            !slices[i].shapes.is_empty()
-                || !supports[i].body.is_empty()
-                || !supports[i].interface.is_empty()
+    progress(0.08, "Slicing");
+    let mut obj_slices: Vec<Vec<LayerSlice>> = machine.iter().map(|m| slice_plan(m, &plan)).collect();
+    let n = plan.len();
+    let mut all: Vec<LayerSlice> = (0..n)
+        .into_par_iter()
+        .map(|i| {
+            let base = &obj_slices[0][i];
+            let shapes = if obj_slices.len() == 1 {
+                base.shapes.clone()
+            } else {
+                let parts: Vec<Shapes> = obj_slices.iter().map(|o| o[i].shapes.clone()).collect();
+                geom::union_all(&parts)
+            };
+            LayerSlice { z: base.z, height: base.height, step: base.step, shapes }
         })
-        .unwrap_or(0);
-    let z_origin = mm.z_min - lead as f64 * step + first as f64 * step;
-    if first > 0 {
-        slices.drain(..first);
-        supports.drain(..first);
-        let z0 = first as f64 * step;
-        for l in &mut slices {
-            l.z -= z0;
-        }
+        .collect();
+    if all.iter().all(|l| l.shapes.is_empty()) {
+        return Err("Slicing produced no layers. Is the model watertight and on the belt?".into());
     }
+    tm("sliced");
 
+    progress(0.2, "Generating supports");
+    let mut supports = if any_support {
+        let w = p.line_width;
+        let mut ov_all: Vec<Shapes> = vec![Vec::new(); n];
+        for (k, o) in objects.iter().enumerate() {
+            if !wants_support[k] {
+                continue;
+            }
+            let os = &obj_settings[k];
+            let auto = support::overhangs(&obj_slices[k], os, &t);
+            let enforce = if o.has_paint(PAINT_ENFORCE) {
+                paint_regions(&machine[k], &o.paint, PAINT_ENFORCE, &plan, w)
+            } else {
+                Vec::new()
+            };
+            let block = if o.has_paint(PAINT_BLOCK) {
+                paint_regions(&machine[k], &o.paint, PAINT_BLOCK, &plan, w)
+            } else {
+                Vec::new()
+            };
+            let ov = support::apply_paint(&obj_slices[k], auto, &enforce, &block, os.process.support_enabled, w);
+            ov_all = ov_all
+                .into_par_iter()
+                .zip(ov)
+                .map(|(a, b)| if a.is_empty() { b } else if b.is_empty() { a } else { geom::union(&a, &b) })
+                .collect();
+        }
+        support::generate(&all, &ov_all, s, &t)
+    } else {
+        vec![SupportLayer::default(); n]
+    };
+
+    // Drop leading layers that ended up with nothing to print.
+    let first = (0..n)
+        .find(|&i| !all[i].shapes.is_empty() || !supports[i].body.is_empty() || !supports[i].interface.is_empty())
+        .unwrap_or(0);
+    let z_origin = plan[first].lo;
+    if first > 0 {
+        let z0 = all[first].z - all[first].step * 0.5;
+        let fix = |v: &mut Vec<LayerSlice>| {
+            v.drain(..first);
+            for l in v.iter_mut() {
+                l.z -= z0;
+            }
+        };
+        fix(&mut all);
+        for o in &mut obj_slices {
+            fix(o);
+        }
+        supports.drain(..first);
+    }
     tm("supports");
+
     progress(0.3, "Building toolpaths");
-    let seam_x = full.bounds().max[0] + 1000.0;
-    let ctx = LayerCtx { s, t, slices: &slices, supports: &supports, seam_x };
+    let seam_x = plate.bounds().map(|b| b.max[0]).unwrap_or(0.0) + 1000.0;
+    let obj_layers: Vec<ObjectLayers> =
+        obj_settings.into_iter().zip(obj_slices).map(|(s, slices)| ObjectLayers { s, slices }).collect();
+    let ctx = LayerCtx { s, t, objects: &obj_layers, supports: &supports, seam_x };
     let done = AtomicUsize::new(0);
-    let n = slices.len();
+    let n = all.len();
     let layers: Vec<LayerPaths> = (0..n)
         .into_par_iter()
         .map(|i| {
@@ -139,7 +341,7 @@ pub fn slice(mesh: &Mesh, s: &Settings, progress: Progress) -> Result<SliceResul
 
     tm("toolpaths");
     progress(0.92, "Writing G-code");
-    let out = gcode::write_gcode(s, &layers, &slices);
+    let out = gcode::write_gcode(s, &layers, &all);
     tm("gcode");
     if s.process.support_enabled && supports.iter().all(|l| l.body.is_empty() && l.interface.is_empty()) {
         warnings.push("Supports are on, but no overhang needed them.".into());
@@ -208,5 +410,174 @@ mod tests {
             .map(|p| p.length())
             .sum();
         assert!(support_len > 100.0, "support length {support_len}");
+    }
+
+    fn t_shape() -> Mesh {
+        let mut post = Mesh::cube([6.0, 6.0, 15.0]);
+        post.translate([7.0, 7.0, 0.0]);
+        let mut slab = Mesh::cube([20.0, 20.0, 3.0]);
+        slab.translate([0.0, 0.0, 15.0]);
+        let mut m = post;
+        m.append(&slab);
+        m.place_on_belt(200.0);
+        m
+    }
+
+    fn role_len(r: &SliceResult, roles: &[Role]) -> f64 {
+        r.layers
+            .iter()
+            .flat_map(|l| l.paths.iter())
+            .filter(|p| roles.contains(&p.role))
+            .map(|p| p.length())
+            .sum()
+    }
+
+    #[test]
+    fn tree_supports() {
+        let mut s = Settings::default();
+        s.process.support_enabled = true;
+        s.process.support_style = crate::settings::SupportStyle::Tree;
+        let tree = slice(&t_shape(), &s, &|_, _| {}).unwrap();
+        let tree_len = role_len(&tree, &[Role::Support, Role::SupportInterface]);
+        s.process.support_style = crate::settings::SupportStyle::Grid;
+        let grid = slice(&t_shape(), &s, &|_, _| {}).unwrap();
+        let grid_len = role_len(&grid, &[Role::Support, Role::SupportInterface]);
+        assert!(tree_len > 100.0, "tree support length {tree_len}");
+        assert!(tree_len < grid_len, "tree {tree_len} vs grid {grid_len}");
+        // every support line stays on the machine
+        for l in &tree.layers {
+            for p in l.paths.iter().filter(|p| p.role == Role::Support) {
+                assert!(p.points.iter().all(|q| q[1] >= -0.01));
+            }
+        }
+    }
+
+    #[test]
+    fn painted_enforcers_and_blockers() {
+        let m = t_shape();
+        let slab: Vec<u8> = (0..m.triangles.len()).map(|k| if k >= 12 { PAINT_ENFORCE } else { 0 }).collect();
+        let mut s = Settings::default();
+        s.process.support_enabled = false;
+        let mut plate = Plate::single(m.clone());
+        plate.objects[0].paint = slab;
+        let r = slice_plate(&plate, &s, &|_, _| {}).unwrap();
+        assert!(role_len(&r, &[Role::Support, Role::SupportInterface]) > 50.0, "enforced support");
+
+        s.process.support_enabled = true;
+        plate.objects[0].paint = vec![PAINT_BLOCK; m.triangles.len()];
+        let r = slice_plate(&plate, &s, &|_, _| {}).unwrap();
+        assert!(role_len(&r, &[Role::Support, Role::SupportInterface]) < 5.0, "blocked support");
+    }
+
+    #[test]
+    fn bridge_between_posts() {
+        // Built in machine space so the slab's underside lies exactly in a
+        // layer plane: its first layer spans the gap with nothing beneath.
+        let s = Settings::default();
+        let t = BeltTransform::new(45.0);
+        let boxm = |x0: f64, y0: f64, z0: f64, sz: [f64; 3]| {
+            let mut c = Mesh::cube(sz);
+            c.translate([x0, y0, z0]);
+            for v in &mut c.vertices {
+                *v = t.machine_to_world(*v);
+            }
+            c
+        };
+        let mut m = boxm(60.0, 0.0, 20.0, [5.0, 20.0, 13.0]);
+        m.append(&boxm(85.0, 0.0, 20.0, [5.0, 20.0, 13.0]));
+        m.append(&boxm(60.0, 8.0, 30.0, [30.0, 12.0, 3.0]));
+        let r = slice(&m, &s, &|_, _| {}).unwrap();
+        let bridges: Vec<&crate::paths::ExtrusionPath> =
+            r.layers.iter().flat_map(|l| l.paths.iter()).filter(|p| p.role == Role::Bridge).collect();
+        let total: f64 = bridges.iter().map(|p| p.length()).sum();
+        assert!(total > 100.0, "bridge length {total}");
+        // lines run across the gap (along X), from post to post
+        let along_x: f64 = bridges
+            .iter()
+            .flat_map(|p| p.points.windows(2))
+            .filter(|w| (w[1][0] - w[0][0]).abs() > 5.0 * (w[1][1] - w[0][1]).abs())
+            .map(|w| crate::geom::dist(w[0], w[1]))
+            .sum();
+        assert!(along_x > total * 0.8, "{along_x} of {total} along X");
+    }
+
+    #[test]
+    fn thin_wall_is_variable_width() {
+        let mut m = Mesh::cube([0.7, 20.0, 10.0]);
+        m.place_on_belt(200.0);
+        let s = Settings::default();
+        let r = slice(&m, &s, &|_, _| {}).unwrap();
+        let mid = &r.layers[r.layers.len() / 2];
+        let var: Vec<_> = mid.paths.iter().filter(|p| p.widths.is_some()).collect();
+        assert!(!var.is_empty(), "no variable-width paths in a 0.7 mm wall");
+        for p in var {
+            for w in p.widths.as_ref().unwrap() {
+                assert!(*w > 0.15 && *w < 0.8, "width {w}");
+            }
+        }
+    }
+
+    #[test]
+    fn objects_with_their_own_settings() {
+        let mut plate = Plate::default();
+        plate.objects.push(PlateObject::new("A", Mesh::cube([15.0, 15.0, 10.0])));
+        let mut b = PlateObject::new("B", Mesh::cube([15.0, 15.0, 10.0]));
+        b.overrides.wall_count = Some(6);
+        b.overrides.infill_density = Some(0.0);
+        plate.objects.push(b);
+        plate.arrange(200.0, 10.0);
+        let ba = plate.objects[0].mesh.bounds();
+        let bb = plate.objects[1].mesh.bounds();
+        assert!(bb.min[0] >= ba.max[0] + 9.9, "side by side across the belt");
+        let s = Settings::default();
+        let r = slice_plate(&plate, &s, &|_, _| {}).unwrap();
+        let mid = &r.layers[r.layers.len() / 2];
+        let split = (ba.max[0] + bb.min[0]) * 0.5;
+        let walls = |left: bool| {
+            mid.paths
+                .iter()
+                .filter(|p| matches!(p.role, Role::InnerWall | Role::OuterWall) && p.closed)
+                .filter(|p| (p.points[0][0] < split) == left)
+                .count()
+        };
+        assert_eq!(walls(true), 3);
+        assert_eq!(walls(false), 6);
+        assert!(!mid.paths.iter().any(|p| p.role == Role::SparseInfill && p.points[0][0] > split));
+    }
+
+    #[test]
+    fn adaptive_layers_follow_the_shape() {
+        let mut m = Mesh::sphere(10.0, 48);
+        m.place_on_belt(200.0);
+        let mut s = Settings::default();
+        s.process.adaptive_layers = true;
+        let r = slice(&m, &s, &|_, _| {}).unwrap();
+        let hs: Vec<f64> = r.layers.iter().map(|l| l.height).collect();
+        let mn = hs.iter().cloned().fold(f64::MAX, f64::min);
+        let mx = hs.iter().cloned().fold(0.0, f64::max);
+        assert!(mn >= s.process.adaptive_min_height - 1e-9 && mx <= s.process.adaptive_max_height + 1e-9);
+        assert!(mx - mn > 0.08, "heights {mn}..{mx}");
+        // layer positions add up: each layer starts where the previous ended
+        for w in r.layers.windows(2) {
+            let gap = (w[1].z - w[1].step * 0.5) - (w[0].z + w[0].step * 0.5);
+            assert!(gap.abs() < 1e-6, "gap {gap}");
+        }
+        assert!(r.gcode.contains(";HEIGHT:0.0") || r.gcode.contains(";HEIGHT:0.1"));
+    }
+
+    #[test]
+    fn arcs_on_round_parts() {
+        let mut m = Mesh::cylinder(15.0, 8.0, 180);
+        m.place_on_belt(200.0);
+        let mut s = Settings::default();
+        s.printer.arc_fitting = true;
+        let r = slice(&m, &s, &|_, _| {}).unwrap();
+        let arcs = r.gcode.lines().filter(|l| l.starts_with("G2 ") || l.starts_with("G3 ")).count();
+        assert!(arcs > 100, "{arcs} arcs");
+        s.printer.arc_fitting = false;
+        let plain = slice(&m, &s, &|_, _| {}).unwrap();
+        assert!(r.gcode.len() < plain.gcode.len());
+        // same plastic either way
+        assert!((r.stats.filament_mm - plain.stats.filament_mm).abs() < plain.stats.filament_mm * 0.01);
     }
 }

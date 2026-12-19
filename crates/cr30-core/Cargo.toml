@@ -12,3 +12,4 @@ toml = "1.2"
 zip = { version = "9", default-features = false, features = ["deflate"] }
 quick-xml = "0.42"
 thiserror = "2"
+spade = "2.15"

@@ -208,8 +208,13 @@ pub fn simplify_closed(c: &Contour, tol: f64) -> Contour {
 }
 
 pub fn rdp(pts: &[Point], tol: f64) -> Vec<Point> {
+    rdp_indices(pts, tol).into_iter().map(|i| pts[i]).collect()
+}
+
+/// Indices of the points kept by Ramer–Douglas–Peucker.
+pub fn rdp_indices(pts: &[Point], tol: f64) -> Vec<usize> {
     if pts.len() < 3 {
-        return pts.to_vec();
+        return (0..pts.len()).collect();
     }
     let mut keep = vec![false; pts.len()];
     keep[0] = true;
@@ -231,7 +236,7 @@ pub fn rdp(pts: &[Point], tol: f64) -> Vec<Point> {
             stack.push((idx, e));
         }
     }
-    pts.iter().zip(keep).filter(|(_, k)| *k).map(|(p, _)| *p).collect()
+    keep.iter().enumerate().filter(|(_, k)| **k).map(|(i, _)| i).collect()
 }
 
 pub fn seg_dist(p: Point, a: Point, b: Point) -> f64 {

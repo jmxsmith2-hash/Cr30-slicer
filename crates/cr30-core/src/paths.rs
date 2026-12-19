@@ -10,6 +10,7 @@ pub enum Role {
     SparseInfill,
     SolidInfill,
     TopSolid,
+    Bridge,
     Ironing,
     Support,
     SupportInterface,
@@ -24,12 +25,13 @@ impl Role {
             Role::SparseInfill => "Sparse infill",
             Role::SolidInfill => "Solid infill",
             Role::TopSolid => "Top surface",
+            Role::Bridge => "Bridge",
             Role::Ironing => "Ironing",
             Role::Support => "Support",
             Role::SupportInterface => "Support interface",
         }
     }
-    pub fn all() -> [Role; 9] {
+    pub fn all() -> [Role; 10] {
         [
             Role::OuterWall,
             Role::InnerWall,
@@ -37,6 +39,7 @@ impl Role {
             Role::SparseInfill,
             Role::SolidInfill,
             Role::TopSolid,
+            Role::Bridge,
             Role::Ironing,
             Role::Support,
             Role::SupportInterface,
@@ -51,6 +54,7 @@ impl Role {
             Role::SparseInfill => [180, 60, 60],
             Role::SolidInfill => [170, 70, 200],
             Role::TopSolid => [230, 70, 90],
+            Role::Bridge => [80, 160, 255],
             Role::Ironing => [120, 220, 200],
             Role::Support => [60, 200, 90],
             Role::SupportInterface => [40, 130, 255],
@@ -70,11 +74,28 @@ pub struct ExtrusionPath {
     pub overhang: Option<Vec<bool>>,
     /// Part of the first layers of an island (slow, wide).
     pub initial: bool,
+    /// Per-point line width for variable-width paths (len = points).
+    pub widths: Option<Vec<f64>>,
 }
 
 impl ExtrusionPath {
     pub fn new(role: Role, points: Vec<Point>, closed: bool, width: f64) -> Self {
-        ExtrusionPath { role, points, closed, width, flow: 1.0, overhang: None, initial: false }
+        ExtrusionPath { role, points, closed, width, flow: 1.0, overhang: None, initial: false, widths: None }
+    }
+
+    /// Open path whose width changes along its length.
+    pub fn variable(role: Role, points: Vec<Point>, widths: Vec<f64>) -> Self {
+        let avg = if widths.is_empty() { 0.0 } else { widths.iter().sum::<f64>() / widths.len() as f64 };
+        ExtrusionPath { widths: Some(widths), ..Self::new(role, points, false, avg) }
+    }
+
+    /// Width of segment `j` (points j → j+1).
+    pub fn segment_width(&self, j: usize) -> f64 {
+        match &self.widths {
+            Some(w) if j + 1 < w.len() => 0.5 * (w[j] + w[j + 1]),
+            Some(w) if !w.is_empty() => w[w.len() - 1],
+            _ => self.width,
+        }
     }
 
     pub fn first(&self) -> Point {
@@ -97,6 +118,9 @@ impl ExtrusionPath {
         self.points.reverse();
         if let Some(o) = self.overhang.as_mut() {
             o.reverse();
+        }
+        if let Some(w) = self.widths.as_mut() {
+            w.reverse();
         }
     }
 }
@@ -138,7 +162,12 @@ pub fn order_nearest(mut paths: Vec<ExtrusionPath>, start: &mut Point) -> Vec<Ex
 #[derive(Clone, Debug, Default)]
 pub struct LayerPaths {
     pub index: usize,
-    /// Belt position (machine Z, relative to print start).
+    /// Belt position of the layer's middle plane (machine Z, relative to the
+    /// start of the print). The nozzle prints at `z + step / 2`.
     pub z: f64,
+    /// Layer thickness perpendicular to the layer, mm.
+    pub height: f64,
+    /// Belt advance for this layer (height / sin θ).
+    pub step: f64,
     pub paths: Vec<ExtrusionPath>,
 }

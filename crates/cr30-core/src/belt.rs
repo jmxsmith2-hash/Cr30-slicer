@@ -61,6 +61,21 @@ impl BeltTransform {
     pub fn vertical_shift(&self, h: f64) -> f64 {
         self.belt_step(h) / self.cos
     }
+
+    /// [`normal_shift`](Self::normal_shift) for two layers `dz` apart on the belt.
+    pub fn normal_shift_dz(&self, dz: f64) -> f64 {
+        dz * self.cos
+    }
+
+    /// [`vertical_shift`](Self::vertical_shift) for two layers `dz` apart on the belt.
+    pub fn vertical_shift_dz(&self, dz: f64) -> f64 {
+        dz / self.cos
+    }
+
+    /// Layer normal in world coordinates (unit vector, x/y/z).
+    pub fn layer_normal(&self) -> [f64; 3] {
+        [0.0, self.sin, self.cos]
+    }
 }
 
 #[cfg(test)]

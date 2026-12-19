@@ -28,6 +28,15 @@ pub enum SeamMode {
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub enum SupportStyle {
+    /// Columns that fill the whole area under an overhang (sturdy, easy).
+    Grid,
+    /// Branches that merge on the way down to the belt (less material,
+    /// smaller scars, easy to remove from curved parts).
+    Tree,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub enum WallOrder {
     InnerOuter,
     OuterInner,
@@ -63,6 +72,11 @@ pub struct PrinterSettings {
     pub deretract_extra: f64,
     pub retract_min_travel: f64,
     pub wipe_distance: f64,
+    /// Replace runs of short segments on curves with G2/G3 arcs. Klipper
+    /// needs `[gcode_arcs]` in printer.cfg; Creality Marlin usually has it.
+    pub arc_fitting: bool,
+    /// Max distance between the arc and the original path, mm.
+    pub arc_tolerance: f64,
     pub start_gcode: String,
     pub end_gcode: String,
     /// Sonic Pad / Moonraker address, e.g. 192.168.1.50 (port 7125 default).
@@ -91,6 +105,8 @@ impl Default for PrinterSettings {
             deretract_extra: 0.0,
             retract_min_travel: 1.5,
             wipe_distance: 1.0,
+            arc_fitting: false,
+            arc_tolerance: 0.02,
             start_gcode: DEFAULT_START_KLIPPER.into(),
             end_gcode: DEFAULT_END.into(),
             moonraker_host: String::new(),
@@ -150,6 +166,8 @@ M84 X Y E
 #[serde(default)]
 pub struct MaterialSettings {
     pub name: String,
+    /// PLA, PETG, TPU, ABS, ASA... written to the G-code header.
+    pub filament_type: String,
     pub nozzle_temp: f64,
     pub first_layer_nozzle_temp: f64,
     pub bed_temp: f64,
@@ -166,12 +184,18 @@ pub struct MaterialSettings {
     /// Slow down when a layer would be faster than this, seconds.
     pub min_layer_time: f64,
     pub min_print_speed: f64,
+    /// Fan while printing bridges and steep overhangs, %.
+    pub bridge_fan: f64,
+    /// Material-specific retraction; `None` uses the printer's value.
+    pub retract_length: Option<f64>,
+    pub retract_speed: Option<f64>,
 }
 
 impl Default for MaterialSettings {
     fn default() -> Self {
         MaterialSettings {
             name: "Generic PLA".into(),
+            filament_type: "PLA".into(),
             // A few degrees hotter than brass defaults: a hardened/steel nozzle
             // transfers heat less well.
             nozzle_temp: 215.0,
@@ -188,7 +212,120 @@ impl Default for MaterialSettings {
             fan_off_first_layers: 1,
             min_layer_time: 6.0,
             min_print_speed: 15.0,
+            bridge_fan: 100.0,
+            retract_length: None,
+            retract_speed: None,
         }
+    }
+}
+
+impl MaterialSettings {
+    pub fn pla() -> Self {
+        Self::default()
+    }
+
+    pub fn silk_pla() -> Self {
+        MaterialSettings {
+            name: "Silk PLA".into(),
+            nozzle_temp: 222.0,
+            first_layer_nozzle_temp: 225.0,
+            // Silk melts more slowly and loses its shine when pushed hard.
+            max_volumetric_flow: 8.0,
+            pressure_advance: 0.05,
+            ..Self::default()
+        }
+    }
+
+    pub fn petg() -> Self {
+        MaterialSettings {
+            name: "Generic PETG".into(),
+            filament_type: "PETG".into(),
+            nozzle_temp: 240.0,
+            first_layer_nozzle_temp: 245.0,
+            bed_temp: 75.0,
+            max_volumetric_flow: 9.0,
+            flow_ratio: 0.96,
+            density: 1.27,
+            cost_per_kg: 22.0,
+            pressure_advance: 0.07,
+            fan_min: 30.0,
+            fan_max: 60.0,
+            fan_off_first_layers: 3,
+            min_layer_time: 8.0,
+            min_print_speed: 15.0,
+            bridge_fan: 70.0,
+            retract_length: Some(1.0),
+            retract_speed: Some(35.0),
+        }
+    }
+
+    pub fn tpu() -> Self {
+        MaterialSettings {
+            name: "Generic TPU 95A".into(),
+            filament_type: "TPU".into(),
+            nozzle_temp: 225.0,
+            first_layer_nozzle_temp: 225.0,
+            bed_temp: 45.0,
+            // Flexible filament buckles if pushed fast.
+            max_volumetric_flow: 3.5,
+            flow_ratio: 1.0,
+            density: 1.21,
+            cost_per_kg: 30.0,
+            pressure_advance: 0.0,
+            fan_min: 50.0,
+            fan_max: 80.0,
+            fan_off_first_layers: 1,
+            min_layer_time: 10.0,
+            min_print_speed: 10.0,
+            bridge_fan: 100.0,
+            retract_length: Some(0.4),
+            retract_speed: Some(20.0),
+        }
+    }
+
+    pub fn abs() -> Self {
+        MaterialSettings {
+            name: "Generic ABS".into(),
+            filament_type: "ABS".into(),
+            nozzle_temp: 250.0,
+            first_layer_nozzle_temp: 250.0,
+            bed_temp: 100.0,
+            max_volumetric_flow: 10.0,
+            flow_ratio: 0.95,
+            density: 1.04,
+            cost_per_kg: 20.0,
+            pressure_advance: 0.05,
+            fan_min: 0.0,
+            fan_max: 20.0,
+            fan_off_first_layers: 3,
+            min_layer_time: 8.0,
+            min_print_speed: 15.0,
+            bridge_fan: 40.0,
+            retract_length: Some(0.8),
+            retract_speed: Some(40.0),
+        }
+    }
+
+    pub fn asa() -> Self {
+        MaterialSettings {
+            name: "Generic ASA".into(),
+            filament_type: "ASA".into(),
+            nozzle_temp: 255.0,
+            first_layer_nozzle_temp: 255.0,
+            density: 1.07,
+            cost_per_kg: 25.0,
+            fan_max: 25.0,
+            ..Self::abs()
+        }
+    }
+
+    pub fn presets() -> Vec<MaterialSettings> {
+        vec![Self::pla(), Self::silk_pla(), Self::petg(), Self::tpu(), Self::abs(), Self::asa()]
+    }
+
+    /// ABS and ASA warp and crack without an enclosure.
+    pub fn needs_enclosure(&self) -> bool {
+        matches!(self.filament_type.to_ascii_uppercase().as_str(), "ABS" | "ASA")
     }
 }
 
@@ -213,6 +350,25 @@ pub struct ProcessSettings {
     pub seam: SeamMode,
     pub gap_fill: bool,
     pub thin_walls: bool,
+    /// Fill gaps and thin features with variable-width lines that follow the
+    /// centre of the gap (instead of fixed-width zig-zags).
+    pub variable_width: bool,
+    /// Narrowest line the variable-width code will print, mm.
+    pub min_line_width: f64,
+    /// Widest variable-width line, as a multiple of the line width.
+    pub max_line_width_factor: f64,
+
+    // adaptive layer height
+    pub adaptive_layers: bool,
+    pub adaptive_min_height: f64,
+    pub adaptive_max_height: f64,
+    /// Largest acceptable stair-step on sloped surfaces, mm. Smaller = finer.
+    pub adaptive_max_cusp: f64,
+
+    // bridges
+    pub bridge_detection: bool,
+    pub bridge_speed: f64,
+    pub bridge_flow: f64,
     /// Treat the first N layers of each part as initial layers (slow, wide).
     pub initial_layers: u32,
     /// Distance from the belt (along the gantry) printed at belt-contact speed, mm.
@@ -242,11 +398,18 @@ pub struct ProcessSettings {
 
     // supports
     pub support_enabled: bool,
+    pub support_style: SupportStyle,
     pub support_angle: f64,
     pub support_density: f64,
     pub support_xy_gap: f64,
     pub support_interface_layers: u32,
     pub support_min_area: f64,
+    /// Tree supports: branch tip diameter, widest trunk, max lean from
+    /// vertical (degrees) and spacing of tips under an overhang.
+    pub tree_tip_diameter: f64,
+    pub tree_max_diameter: f64,
+    pub tree_branch_angle: f64,
+    pub tree_tip_spacing: f64,
 
     // batch production on the belt
     pub copies: u32,
@@ -276,6 +439,16 @@ impl Default for ProcessSettings {
             seam: SeamMode::Aligned,
             gap_fill: true,
             thin_walls: true,
+            variable_width: true,
+            min_line_width: 0.2,
+            max_line_width_factor: 1.6,
+            adaptive_layers: false,
+            adaptive_min_height: 0.08,
+            adaptive_max_height: 0.28,
+            adaptive_max_cusp: 0.15,
+            bridge_detection: true,
+            bridge_speed: 30.0,
+            bridge_flow: 0.95,
             initial_layers: 3,
             belt_contact_band: 0.6,
             belt_contact_flow: 1.05,
@@ -298,11 +471,16 @@ impl Default for ProcessSettings {
             top_accel: 1500.0,
             initial_layer_accel: 600.0,
             support_enabled: false,
+            support_style: SupportStyle::Grid,
             support_angle: 55.0,
             support_density: 0.18,
             support_xy_gap: 0.6,
             support_interface_layers: 2,
             support_min_area: 1.0,
+            tree_tip_diameter: 1.2,
+            tree_max_diameter: 8.0,
+            tree_branch_angle: 40.0,
+            tree_tip_spacing: 3.0,
             copies: 1,
             copy_gap: 10.0,
             ironing: false,
@@ -332,6 +510,10 @@ impl ProcessSettings {
             small_perimeter_speed: 30.0,
             overhang_speed: 20.0,
             seam: SeamMode::Aligned,
+            adaptive_min_height: 0.06,
+            adaptive_max_height: 0.16,
+            adaptive_max_cusp: 0.08,
+            bridge_speed: 25.0,
             ..Default::default()
         }
     }
@@ -362,6 +544,55 @@ impl ProcessSettings {
     }
 }
 
+/// Per-object changes on top of the process profile. `None` = use the profile.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct ObjectOverrides {
+    pub wall_count: Option<u32>,
+    pub top_layers: Option<u32>,
+    pub bottom_layers: Option<u32>,
+    pub infill_density: Option<f64>,
+    pub infill_pattern: Option<InfillPattern>,
+    pub support_enabled: Option<bool>,
+    pub seam: Option<SeamMode>,
+    pub ironing: Option<bool>,
+}
+
+impl ObjectOverrides {
+    pub fn is_empty(&self) -> bool {
+        *self == ObjectOverrides::default()
+    }
+
+    pub fn apply(&self, p: &ProcessSettings) -> ProcessSettings {
+        let mut q = p.clone();
+        if let Some(v) = self.wall_count {
+            q.wall_count = v;
+        }
+        if let Some(v) = self.top_layers {
+            q.top_layers = v;
+        }
+        if let Some(v) = self.bottom_layers {
+            q.bottom_layers = v;
+        }
+        if let Some(v) = self.infill_density {
+            q.infill_density = v;
+        }
+        if let Some(v) = self.infill_pattern {
+            q.infill_pattern = v;
+        }
+        if let Some(v) = self.support_enabled {
+            q.support_enabled = v;
+        }
+        if let Some(v) = self.seam {
+            q.seam = v;
+        }
+        if let Some(v) = self.ironing {
+            q.ironing = v;
+        }
+        q
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -382,6 +613,18 @@ impl Settings {
     /// thickness equals `layer_height`.
     pub fn belt_step(&self) -> f64 {
         self.process.layer_height / self.printer.gantry_angle.to_radians().sin()
+    }
+
+    /// Retraction length and speed, letting the material override the printer.
+    pub fn retraction(&self) -> (f64, f64) {
+        (
+            self.material.retract_length.unwrap_or(self.printer.retract_length),
+            self.material.retract_speed.unwrap_or(self.printer.retract_speed),
+        )
+    }
+
+    pub fn with_overrides(&self, o: &ObjectOverrides) -> Settings {
+        Settings { printer: self.printer.clone(), material: self.material.clone(), process: o.apply(&self.process) }
     }
 }
 

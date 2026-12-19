@@ -110,6 +110,16 @@ impl Mesh {
 
     /// Load all build items of a 3MF file into one mesh.
     pub fn from_3mf_bytes(data: &[u8]) -> Result<Mesh, MeshError> {
+        let objs = Self::objects_from_3mf_bytes(data)?;
+        let mut m = Mesh::default();
+        for (_, o) in objs {
+            m.append(&o);
+        }
+        Ok(m)
+    }
+
+    /// Load every build item of a 3MF file as its own named mesh.
+    pub fn objects_from_3mf_bytes(data: &[u8]) -> Result<Vec<(String, Mesh)>, MeshError> {
         let mut zip = zip::ZipArchive::new(Cursor::new(data))
             .map_err(|e| MeshError::Invalid(format!("3MF zip: {e}")))?;
         let mut models: HashMap<String, String> = HashMap::new();
@@ -133,14 +143,25 @@ impl Mesh {
             parsed.insert(k.clone(), parse_3mf_model(v)?);
         }
         let main = &parsed[&main_key];
-        let mut tris = Vec::new();
-        for (id, tf) in &main.build {
+        let mut out = Vec::new();
+        for (k, (id, tf)) in main.build.iter().enumerate() {
+            let mut tris = Vec::new();
             emit_object(&parsed, &main_key, *id, tf, &mut tris, 0);
+            if tris.is_empty() {
+                continue;
+            }
+            let name = main
+                .objects
+                .get(id)
+                .and_then(|o| o.name.clone())
+                .filter(|n| !n.trim().is_empty())
+                .unwrap_or_else(|| format!("Object {}", k + 1));
+            out.push((name, Mesh::from_soup(&tris)));
         }
-        if tris.is_empty() {
+        if out.is_empty() {
             return Err(MeshError::Invalid("3MF contained no triangles".into()));
         }
-        Ok(Mesh::from_soup(&tris))
+        Ok(out)
     }
 
     pub fn bounds(&self) -> Aabb {
@@ -242,6 +263,47 @@ impl Mesh {
         ];
         Mesh { vertices: v.to_vec(), triangles: t.to_vec() }
     }
+
+    /// Upright cylinder with its base centred on the origin.
+    pub fn cylinder(r: f64, h: f64, segments: usize) -> Mesh {
+        let n = segments.max(3);
+        let mut tris = Vec::with_capacity(n * 4);
+        for k in 0..n {
+            let a0 = k as f64 / n as f64 * std::f64::consts::TAU;
+            let a1 = (k + 1) as f64 / n as f64 * std::f64::consts::TAU;
+            let p0 = [r * a0.cos(), r * a0.sin()];
+            let p1 = [r * a1.cos(), r * a1.sin()];
+            tris.push([[0.0, 0.0, 0.0], [p1[0], p1[1], 0.0], [p0[0], p0[1], 0.0]]);
+            tris.push([[0.0, 0.0, h], [p0[0], p0[1], h], [p1[0], p1[1], h]]);
+            tris.push([[p0[0], p0[1], 0.0], [p1[0], p1[1], 0.0], [p1[0], p1[1], h]]);
+            tris.push([[p0[0], p0[1], 0.0], [p1[0], p1[1], h], [p0[0], p0[1], h]]);
+        }
+        Mesh::from_soup(&tris)
+    }
+
+    /// UV sphere centred on the origin.
+    pub fn sphere(r: f64, segments: usize) -> Mesh {
+        let n = segments.max(4);
+        let m = n / 2;
+        let pt = |i: usize, j: usize| {
+            let th = i as f64 / m as f64 * std::f64::consts::PI;
+            let ph = j as f64 / n as f64 * std::f64::consts::TAU;
+            [r * th.sin() * ph.cos(), r * th.sin() * ph.sin(), -r * th.cos()]
+        };
+        let mut tris = Vec::new();
+        for i in 0..m {
+            for j in 0..n {
+                let (a, b, c, d) = (pt(i, j), pt(i, j + 1), pt(i + 1, j + 1), pt(i + 1, j));
+                if i > 0 {
+                    tris.push([a, b, d]);
+                }
+                if i + 1 < m {
+                    tris.push([b, c, d]);
+                }
+            }
+        }
+        Mesh::from_soup(&tris)
+    }
 }
 
 pub fn apply(m: &[[f64; 4]; 3], v: [f64; 3]) -> [f64; 3] {
@@ -271,6 +333,7 @@ const IDENTITY: [[f64; 4]; 3] = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.
 
 #[derive(Default)]
 struct ThreeMfObject {
+    name: Option<String>,
     vertices: Vec<[f64; 3]>,
     triangles: Vec<[u32; 3]>,
     components: Vec<(Option<String>, u32, [[f64; 4]; 3])>,
@@ -339,7 +402,8 @@ fn parse_3mf_model(xml: &str) -> Result<ThreeMfModel, MeshError> {
             }
             "object" => {
                 let id = num("id") as u32;
-                cur = Some((id, ThreeMfObject::default()));
+                let name = attrs.get("name").map(|n| unescape_xml(n));
+                cur = Some((id, ThreeMfObject { name, ..Default::default() }));
             }
             "vertex" => {
                 if let Some((_, o)) = cur.as_mut() {
@@ -365,6 +429,10 @@ fn parse_3mf_model(xml: &str) -> Result<ThreeMfModel, MeshError> {
         }
     }
     Ok(model)
+}
+
+fn unescape_xml(s: &str) -> String {
+    s.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&apos;", "'").replace("&amp;", "&")
 }
 
 fn emit_object(
@@ -405,6 +473,27 @@ mod tests {
         assert_eq!(c.open_edges(), 0);
         let b = c.bounds();
         assert_eq!(b.size(), [10.0, 20.0, 30.0]);
+    }
+
+    #[test]
+    fn primitives_are_watertight() {
+        assert_eq!(Mesh::cylinder(5.0, 10.0, 32).open_edges(), 0);
+        assert_eq!(Mesh::sphere(5.0, 24).open_edges(), 0);
+        // outward winding: positive signed volume
+        let vol = |m: &Mesh| -> f64 {
+            m.triangles
+                .iter()
+                .map(|t| {
+                    let (a, b, c) = (m.vertices[t[0] as usize], m.vertices[t[1] as usize], m.vertices[t[2] as usize]);
+                    (a[0] * (b[1] * c[2] - b[2] * c[1]) - a[1] * (b[0] * c[2] - b[2] * c[0])
+                        + a[2] * (b[0] * c[1] - b[1] * c[0]))
+                        / 6.0
+                })
+                .sum()
+        };
+        assert!(vol(&Mesh::cylinder(5.0, 10.0, 64)) > 700.0);
+        assert!(vol(&Mesh::sphere(5.0, 32)) > 450.0);
+        assert!(vol(&Mesh::cube([1.0, 1.0, 1.0])) > 0.99);
     }
 
     #[test]

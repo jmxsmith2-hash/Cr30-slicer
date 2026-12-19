@@ -3,29 +3,39 @@
 use crate::belt::BeltTransform;
 use crate::geom::{self, dist, EdgeGrid, Point, Shapes};
 use crate::infill;
+use crate::medial;
 use crate::paths::{order_nearest, ExtrusionPath, LayerPaths, Role};
-use crate::settings::{InfillPattern, SeamMode, Settings, WallOrder};
+use crate::settings::{InfillPattern, ProcessSettings, SeamMode, Settings, SupportStyle, WallOrder};
 use crate::slice::LayerSlice;
 use crate::support::SupportLayer;
 use std::f64::consts::{FRAC_PI_2, FRAC_PI_4};
 
+/// One object on the plate, sliced on the shared layer plan.
+pub struct ObjectLayers {
+    /// Effective settings (process profile + the object's overrides).
+    pub s: Settings,
+    pub slices: Vec<LayerSlice>,
+}
+
 pub struct LayerCtx<'a> {
+    /// Plate-wide settings (supports, speeds).
     pub s: &'a Settings,
     pub t: BeltTransform,
-    pub slices: &'a [LayerSlice],
+    pub objects: &'a [ObjectLayers],
     pub supports: &'a [SupportLayer],
     /// Seam target X (to the right of every part) for aligned seams.
     pub seam_x: f64,
 }
 
-/// Regions shared by all islands of a layer.
+/// Regions shared by all islands of one object in a layer.
 struct LayerRegions {
     /// Area that needs no solid skin (covered above, below and along the gantry).
     cover: Shapes,
     /// Exposed top-type surfaces (get top speed / ironing).
     top_exposed: Shapes,
-    /// Previous layer shifted along the layer normal (for overhang tests).
-    prev_support: Option<EdgeGrid>,
+    /// Previous layer shifted along the layer normal (what this layer rests on).
+    prev: Shapes,
+    prev_grid: Option<EdgeGrid>,
 }
 
 fn intersect_range(slices: &[LayerSlice], range: std::ops::Range<i64>) -> Shapes {
@@ -46,81 +56,74 @@ fn intersect_range(slices: &[LayerSlice], range: std::ops::Range<i64>) -> Shapes
     acc.unwrap_or_default()
 }
 
-fn layer_regions(ctx: &LayerCtx, i: usize) -> LayerRegions {
-    let p = &ctx.s.process;
+fn layer_regions(s: &Settings, t: &BeltTransform, slices: &[LayerSlice], i: usize) -> LayerRegions {
+    let p = &s.process;
     let h = p.layer_height;
-    let shapes = &ctx.slices[i].shapes;
+    let shapes = &slices[i].shapes;
     let ii = i as i64;
-    let above = intersect_range(ctx.slices, ii + 1..ii + 1 + p.top_layers as i64);
-    let below = intersect_range(ctx.slices, ii - p.bottom_layers as i64..ii);
+    let above = intersect_range(slices, ii + 1..ii + 1 + p.top_layers as i64);
+    let below = intersect_range(slices, ii - p.bottom_layers as i64..ii);
     // World top / bottom surfaces show up as boundaries along the gantry (Y)
     // inside each layer. A point is covered if there is material d above and
     // below it along Y.
-    let d_top = p.top_layers as f64 * h / ctx.t.sin;
-    let d_bot = (p.bottom_layers as f64 * h).max(p.belt_floor_thickness) / ctx.t.sin;
+    let d_top = p.top_layers as f64 * h / t.sin;
+    let d_bot = (p.bottom_layers as f64 * h).max(p.belt_floor_thickness) / t.sin;
     let up = geom::translate(shapes, 0.0, -d_top);
     let down = geom::translate(shapes, 0.0, d_bot);
     let mut cover = geom::intersection(&above, &below);
     cover = geom::intersection(&cover, &up);
     cover = geom::intersection(&cover, &down);
 
-    let next = if i + 1 < ctx.slices.len() { ctx.slices[i + 1].shapes.clone() } else { Vec::new() };
+    let next = if i + 1 < slices.len() { slices[i + 1].shapes.clone() } else { Vec::new() };
     let mut top_exposed = geom::difference(shapes, &next);
     let world_top = geom::difference(shapes, &geom::translate(shapes, 0.0, -p.line_width * 2.0));
     top_exposed = geom::union(&top_exposed, &world_top);
 
-    let prev_support = if i > 0 && !ctx.slices[i - 1].shapes.is_empty() {
-        let prev = geom::translate(&ctx.slices[i - 1].shapes, 0.0, ctx.t.normal_shift(h));
-        let prev = geom::offset(&prev, p.outer_wall_width * 0.15);
-        Some(EdgeGrid::new(&prev, 2.0))
+    let (prev, prev_grid) = if i > 0 && !slices[i - 1].shapes.is_empty() {
+        let dz = slices[i].z - slices[i - 1].z;
+        let prev = geom::translate(&slices[i - 1].shapes, 0.0, t.normal_shift_dz(dz));
+        let grid = EdgeGrid::new(&geom::offset(&prev, p.outer_wall_width * 0.15), 2.0);
+        (prev, Some(grid))
     } else {
-        None
+        (Vec::new(), None)
     };
-    LayerRegions { cover, top_exposed, prev_support }
+    LayerRegions { cover, top_exposed, prev, prev_grid }
 }
 
 struct Island {
     walls: Vec<Vec<ExtrusionPath>>, // by wall index (0 = outer)
+    /// Variable-width thin walls (printed with the outer wall).
+    thin: Vec<ExtrusionPath>,
     gaps: Vec<ExtrusionPath>,
     fills: Vec<ExtrusionPath>,
     centre: Point,
+    wall_order: WallOrder,
+    seam: SeamMode,
 }
 
 pub fn build_layer(ctx: &LayerCtx, i: usize) -> LayerPaths {
     let s = ctx.s;
     let p = &s.process;
-    let slice = &ctx.slices[i];
-    let mut out = LayerPaths { index: i, z: slice.z, paths: Vec::new() };
-    let regions = if slice.shapes.is_empty() { None } else { Some(layer_regions(ctx, i)) };
+    let first = ctx.objects.first().and_then(|o| o.slices.get(i));
+    let (z, height, step) = first.map(|l| (l.z, l.height, l.step)).unwrap_or((0.0, p.layer_height, 0.0));
+    let mut out = LayerPaths { index: i, z, height, step, paths: Vec::new() };
 
     // Supports first: they hold up what we print next.
     if let Some(sup) = ctx.supports.get(i) {
-        let w = p.line_width;
-        let mut sp = Vec::new();
-        if !sup.body.is_empty() {
-            let region = geom::offset(&sup.body, -w * 0.5);
-            let spacing = infill::spacing_for(p.support_density, w);
-            for l in infill::rectilinear(&region, FRAC_PI_2, spacing, true) {
-                sp.push(ExtrusionPath::new(Role::Support, l, false, w));
-            }
-        }
-        if !sup.interface.is_empty() {
-            let region = geom::offset(&sup.interface, -w * 0.5);
-            for l in infill::rectilinear(&region, 0.0, w / 0.75, true) {
-                sp.push(ExtrusionPath::new(Role::SupportInterface, l, false, w));
-            }
-        }
-        let mut pos = [0.0, 0.0];
-        out.paths.extend(order_nearest(sp, &mut pos));
+        out.paths.extend(support_paths(s, sup, i));
     }
 
-    let Some(regions) = regions else { return out };
-
-    let mut islands: Vec<Island> = slice
-        .shapes
-        .iter()
-        .map(|shape| build_island(ctx, i, &regions, vec![shape.clone()]))
-        .collect();
+    let mut islands: Vec<Island> = Vec::new();
+    for obj in ctx.objects {
+        let Some(sl) = obj.slices.get(i) else { continue };
+        if sl.shapes.is_empty() {
+            continue;
+        }
+        let regions = layer_regions(&obj.s, &ctx.t, &obj.slices, i);
+        for shape in &sl.shapes {
+            islands.push(build_island(obj, ctx.seam_x, i, &regions, vec![shape.clone()]));
+        }
+    }
 
     // Order islands nearest-neighbour, then emit walls/gaps/fills per island.
     let mut pos = out.paths.last().map(|p| p.last()).unwrap_or([0.0, 0.0]);
@@ -132,7 +135,7 @@ pub fn build_layer(ctx: &LayerCtx, i: usize) -> LayerPaths {
             .unwrap();
         let isl = islands.swap_remove(k);
         let n = isl.walls.len();
-        let order: Vec<usize> = match p.wall_order {
+        let order: Vec<usize> = match isl.wall_order {
             WallOrder::InnerOuter => (0..n).rev().collect(),
             WallOrder::OuterInner => (0..n).collect(),
             WallOrder::InnerOuterInner => {
@@ -147,11 +150,10 @@ pub fn build_layer(ctx: &LayerCtx, i: usize) -> LayerPaths {
             }
         };
         let mut walls = isl.walls;
+        let mut thin = Some(isl.thin);
         for wi in order {
-            let loops = std::mem::take(&mut walls[wi]);
-            let mut loops: Vec<ExtrusionPath> = loops;
+            let mut loops = std::mem::take(&mut walls[wi]);
             // Choose seams now that we know the nozzle position.
-            let mut ordered = Vec::new();
             while !loops.is_empty() {
                 let (li, _) = loops
                     .iter()
@@ -160,56 +162,218 @@ pub fn build_layer(ctx: &LayerCtx, i: usize) -> LayerPaths {
                     .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap())
                     .unwrap();
                 let mut l = loops.swap_remove(li);
-                set_seam(&mut l, p.seam, pos, ctx.seam_x, i);
+                set_seam(&mut l, isl.seam, pos, ctx.seam_x, i);
                 pos = l.last();
-                ordered.push(l);
+                out.paths.push(l);
             }
-            out.paths.extend(ordered);
+            if wi == 0 {
+                out.paths.extend(order_nearest(thin.take().unwrap_or_default(), &mut pos));
+            }
+        }
+        if let Some(t) = thin {
+            out.paths.extend(order_nearest(t, &mut pos));
         }
         out.paths.extend(order_nearest(isl.gaps, &mut pos));
-        out.paths.extend(order_nearest(isl.fills, &mut pos));
+        // bridges keep their place at the front of the fills
+        let (bridges, rest): (Vec<_>, Vec<_>) = isl.fills.into_iter().partition(|f| f.role == Role::Bridge);
+        out.paths.extend(order_nearest(bridges, &mut pos));
+        out.paths.extend(order_nearest(rest, &mut pos));
     }
     out
+}
+
+fn support_paths(s: &Settings, sup: &SupportLayer, i: usize) -> Vec<ExtrusionPath> {
+    let p = &s.process;
+    let w = p.line_width;
+    let mut sp = Vec::new();
+    if !sup.body.is_empty() {
+        let spacing = infill::spacing_for(p.support_density, w);
+        match p.support_style {
+            SupportStyle::Grid => {
+                let region = geom::offset(&sup.body, -w * 0.5);
+                for l in infill::rectilinear(&region, FRAC_PI_2, spacing, true) {
+                    sp.push(ExtrusionPath::new(Role::Support, l, false, w));
+                }
+            }
+            SupportStyle::Tree => {
+                // Branches are thin: give each a wall so it stands up, and a
+                // little infill inside the thick trunks.
+                let wall = geom::offset(&sup.body, -w * 0.5);
+                for c in wall.iter().flatten() {
+                    if c.len() >= 3 {
+                        sp.push(ExtrusionPath::new(Role::Support, c.clone(), true, w));
+                    }
+                }
+                let inner = geom::offset(&sup.body, -w * 1.2);
+                let angle = if i % 2 == 0 { FRAC_PI_4 } else { -FRAC_PI_4 };
+                for l in infill::rectilinear(&inner, angle, spacing.min(w * 4.0), true) {
+                    sp.push(ExtrusionPath::new(Role::Support, l, false, w));
+                }
+            }
+        }
+    }
+    if !sup.interface.is_empty() {
+        let region = geom::offset(&sup.interface, -w * 0.5);
+        for l in infill::rectilinear(&region, 0.0, w / 0.75, true) {
+            sp.push(ExtrusionPath::new(Role::SupportInterface, l, false, w));
+        }
+    }
+    let mut pos = [0.0, 0.0];
+    order_nearest(sp, &mut pos)
 }
 
 fn nearest_point_dist(pts: &[Point], p: Point) -> f64 {
     pts.iter().map(|q| dist(*q, p)).fold(f64::MAX, f64::min)
 }
 
-fn build_island(ctx: &LayerCtx, i: usize, regions: &LayerRegions, island: Shapes) -> Island {
-    let p = &ctx.s.process;
+/// Centre lines of thin regions, each with its own width along its length.
+fn variable_width_lines(region: &Shapes, p: &ProcessSettings, w: f64, role: Role, initial: bool) -> Vec<ExtrusionPath> {
+    if region.is_empty() {
+        return Vec::new();
+    }
+    let sample = (w * 0.2).clamp(0.04, 0.1);
+    let lines = medial::medial_axis(region, sample);
+    let lines = medial::printable(lines, p.min_line_width.max(0.05), w * p.max_line_width_factor.max(1.0), w);
+    lines
+        .into_iter()
+        .map(|l| {
+            let mut e = ExtrusionPath::variable(role, l.points, l.widths);
+            e.initial = initial;
+            e
+        })
+        .collect()
+}
+
+fn rectilinear_gap_fill(all: &Shapes, w: f64, initial: bool) -> Vec<ExtrusionPath> {
+    let mut gaps = Vec::new();
+    for shape in all {
+        let sh = vec![shape.clone()];
+        if geom::shapes_area(&sh) < w * w {
+            continue;
+        }
+        let bb = geom::bbox(&sh);
+        // fill across the gap's short direction
+        let angle = if bb.max[0] - bb.min[0] > bb.max[1] - bb.min[1] { 0.0 } else { FRAC_PI_2 };
+        let region = geom::offset(&sh, -w * 0.2);
+        for l in infill::rectilinear(&region, angle + FRAC_PI_2, w * 0.9, true) {
+            if geom::contour_length(&l, false) > w {
+                let mut e = ExtrusionPath::new(Role::GapFill, l, false, w * 0.9);
+                e.initial = initial;
+                gaps.push(e);
+            }
+        }
+    }
+    gaps
+}
+
+/// Bridges: solid areas with nothing under them. Lines run in the direction
+/// that lands the most of them on solid ground at both ends.
+fn bridges(solid: &Shapes, fill_area: &Shapes, regions: &LayerRegions, s: &Settings, w: f64) -> (Vec<ExtrusionPath>, Shapes) {
+    let p = &s.process;
+    let Some(anchor) = &regions.prev_grid else { return (Vec::new(), Vec::new()) };
+    if solid.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    let unsupported = geom::difference(solid, &geom::offset(&regions.prev, w * 0.25));
+    let unsupported = geom::opening(&unsupported, w * 0.75);
+    let d = s.printer.nozzle_diameter;
+    let mut paths = Vec::new();
+    let mut covered: Vec<Shapes> = Vec::new();
+    for sh in unsupported {
+        let one = vec![sh];
+        if geom::shapes_area(&one) < 4.0 * w * w {
+            continue;
+        }
+        // Lines reach past the gap onto whatever holds them up (walls or infill).
+        let region = geom::intersection(&geom::offset(&one, w * 1.5), fill_area);
+        if region.is_empty() {
+            continue;
+        }
+        let mut best = (f64::MIN, 0.0);
+        for k in 0..12 {
+            let angle = k as f64 * std::f64::consts::PI / 12.0;
+            let segs = geom::scanline_fill(&region, angle, d * 2.0, 0.5);
+            let (mut anchored, mut total, mut count) = (0.0, 0.0, 0usize);
+            for sg in &segs {
+                let len = dist(sg[0], sg[1]);
+                if len < 1e-6 {
+                    continue;
+                }
+                let u = [(sg[1][0] - sg[0][0]) / len, (sg[1][1] - sg[0][1]) / len];
+                let inset = (w * 0.3).min(len * 0.5);
+                let a = [sg[0][0] + u[0] * inset, sg[0][1] + u[1] * inset];
+                let b = [sg[1][0] - u[0] * inset, sg[1][1] - u[1] * inset];
+                if anchor.contains(a) && anchor.contains(b) {
+                    anchored += len;
+                }
+                total += len;
+                count += 1;
+            }
+            if count == 0 {
+                continue;
+            }
+            // mostly anchored, then shortest spans
+            let score = anchored / total - 0.002 * (total / count as f64);
+            if score > best.0 {
+                best = (score, angle);
+            }
+        }
+        for l in infill::rectilinear(&region, best.1, d, true) {
+            let mut e = ExtrusionPath::new(Role::Bridge, l, false, d);
+            e.flow = p.bridge_flow;
+            paths.push(e);
+        }
+        covered.push(region);
+    }
+    (paths, geom::union_all(&covered))
+}
+
+fn build_island(obj: &ObjectLayers, seam_x: f64, i: usize, regions: &LayerRegions, island: Shapes) -> Island {
+    let s = &obj.s;
+    let p = &s.process;
+    let _ = seam_x;
     let n_init = p.initial_layers.max(1) as i64;
     let back = i as i64 - n_init;
     let initial = if back < 0 {
         true
     } else {
-        let earlier = &ctx.slices[back as usize].shapes;
+        let earlier = &obj.slices[back as usize].shapes;
         let ov = geom::intersection(&island, earlier);
         geom::shapes_area(&ov) < 0.02 * geom::shapes_area(&island)
     };
     let w = if initial { p.first_layer_width } else { p.line_width };
     let wo = if initial { p.first_layer_width } else { p.outer_wall_width };
+    let variable = p.variable_width;
 
     // --- walls ---
     let mut walls: Vec<Vec<ExtrusionPath>> = Vec::new();
     let mut gap_regions: Vec<Shapes> = Vec::new();
+    let mut thin_regions: Vec<Shapes> = Vec::new();
     let mut edge = island.clone();
     for k in 0..p.wall_count.max(1) as usize {
         let wk = if k == 0 { wo } else { w };
-        let centre = geom::offset(&edge, -wk / 2.0);
+        let wanted = p.gap_fill || (k == 0 && p.thin_walls);
+        // A loop needs room for two lines side by side. Where the region is
+        // narrower than that, a loop would overlap itself; with variable
+        // width on, those parts get one centre line of the right width instead.
+        let centre = if variable && wanted {
+            geom::offset(&geom::offset(&edge, -wk * 0.98), wk * 0.48)
+        } else {
+            geom::offset(&edge, -wk / 2.0)
+        };
         if centre.is_empty() {
-            if p.gap_fill || (k == 0 && p.thin_walls) {
-                gap_regions.push(edge.clone());
+            if wanted {
+                if k == 0 { thin_regions.push(edge.clone()) } else { gap_regions.push(edge.clone()) }
             }
             edge = Vec::new();
             break;
         }
-        if p.gap_fill || (k == 0 && p.thin_walls) {
+        if wanted {
             // Parts of `edge` this wall cannot reach (too thin for a full line).
             let reach = geom::offset(&centre, wk / 2.0 + 0.01);
             let missed = geom::difference(&edge, &reach);
             if !missed.is_empty() {
-                gap_regions.push(missed);
+                if k == 0 { thin_regions.push(missed) } else { gap_regions.push(missed) }
             }
         }
         let mut loops = Vec::new();
@@ -229,7 +393,7 @@ fn build_island(ctx: &LayerCtx, i: usize, regions: &LayerRegions, island: Shapes
             );
             path.initial = initial;
             if k == 0 {
-                if let Some(g) = &regions.prev_support {
+                if let Some(g) = &regions.prev_grid {
                     let pts = &path.points;
                     let n = pts.len();
                     let flags: Vec<bool> = (0..n)
@@ -252,28 +416,33 @@ fn build_island(ctx: &LayerCtx, i: usize, regions: &LayerRegions, island: Shapes
             break;
         }
     }
+    // Necks inside the innermost wall too narrow for infill lines.
+    if p.gap_fill && variable && !edge.is_empty() {
+        let opened = geom::opening(&edge, w * 0.5);
+        let necks = geom::difference(&edge, &opened);
+        if !necks.is_empty() {
+            gap_regions.push(necks);
+        }
+        edge = opened;
+    }
 
-    // --- gap fill ---
+    // --- thin walls and gap fill ---
+    let mut thin = Vec::new();
     let mut gaps = Vec::new();
+    if !thin_regions.is_empty() {
+        let all = geom::union_all(&thin_regions);
+        if variable {
+            thin = variable_width_lines(&all, p, wo, Role::OuterWall, initial);
+        } else {
+            gaps.extend(rectilinear_gap_fill(&geom::opening(&all, w * 0.12), w, initial));
+        }
+    }
     if !gap_regions.is_empty() {
         let all = geom::union_all(&gap_regions);
-        let all = geom::opening(&all, w * 0.12);
-        for shape in all {
-            let sh = vec![shape];
-            if geom::shapes_area(&sh) < w * w {
-                continue;
-            }
-            let bb = geom::bbox(&sh);
-            // fill along the long direction of the gap
-            let angle = if bb.max[0] - bb.min[0] > bb.max[1] - bb.min[1] { 0.0 } else { FRAC_PI_2 };
-            let region = geom::offset(&sh, -w * 0.2);
-            for l in infill::rectilinear(&region, angle + FRAC_PI_2, w * 0.9, true) {
-                if geom::contour_length(&l, false) > w {
-                    let mut e = ExtrusionPath::new(Role::GapFill, l, false, w * 0.9);
-                    e.initial = initial;
-                    gaps.push(e);
-                }
-            }
+        if variable {
+            gaps.extend(variable_width_lines(&all, p, w, Role::GapFill, initial));
+        } else {
+            gaps.extend(rectilinear_gap_fill(&geom::opening(&all, w * 0.12), w, initial));
         }
     }
 
@@ -300,7 +469,16 @@ fn build_island(ctx: &LayerCtx, i: usize, regions: &LayerRegions, island: Shapes
             solid = geom::union(&solid, &sparse);
             sparse.clear();
         }
-        let solid_clip = geom::intersection(&fill_area, &geom::offset(&solid, overlap));
+        let mut solid_clip = geom::intersection(&fill_area, &geom::offset(&solid, overlap));
+        let mut bridged: Shapes = Vec::new();
+        if p.bridge_detection && !initial {
+            let (b, covered) = bridges(&solid_clip, &fill_area, regions, s, w);
+            if !b.is_empty() {
+                fills.extend(b);
+                bridged = geom::offset(&covered, w * 0.1);
+                solid_clip = geom::difference(&solid_clip, &bridged);
+            }
+        }
         let top_clip = geom::intersection(&solid_clip, &regions.top_exposed);
         let top_clip = geom::opening(&top_clip, w * 0.5);
         let solid_rest = geom::difference(&solid_clip, &top_clip);
@@ -324,7 +502,10 @@ fn build_island(ctx: &LayerCtx, i: usize, regions: &LayerRegions, island: Shapes
             }
         }
         if !sparse.is_empty() {
-            let sparse_clip = geom::intersection(&fill_area, &sparse);
+            let mut sparse_clip = geom::intersection(&fill_area, &sparse);
+            if !bridged.is_empty() {
+                sparse_clip = geom::difference(&sparse_clip, &bridged);
+            }
             let spacing = infill::spacing_for(p.infill_density, w);
             let lines = match p.infill_pattern {
                 InfillPattern::Rectilinear => infill::rectilinear(&sparse_clip, angle, spacing, true),
@@ -333,7 +514,7 @@ fn build_island(ctx: &LayerCtx, i: usize, regions: &LayerRegions, island: Shapes
                     v.extend(infill::rectilinear(&sparse_clip, -FRAC_PI_4, spacing * 2.0, false));
                     v
                 }
-                InfillPattern::Gyroid => infill::gyroid(&sparse_clip, ctx.slices[i].z, spacing),
+                InfillPattern::Gyroid => infill::gyroid(&sparse_clip, obj.slices[i].z, spacing),
                 InfillPattern::Honeycomb => honeycomb(&sparse_clip, spacing, i),
             };
             for l in lines {
@@ -347,9 +528,12 @@ fn build_island(ctx: &LayerCtx, i: usize, regions: &LayerRegions, island: Shapes
     let bb = geom::bbox(&island);
     Island {
         walls,
+        thin,
         gaps,
         fills,
         centre: [(bb.min[0] + bb.max[0]) * 0.5, (bb.min[1] + bb.max[1]) * 0.5],
+        wall_order: p.wall_order,
+        seam: p.seam,
     }
 }
 

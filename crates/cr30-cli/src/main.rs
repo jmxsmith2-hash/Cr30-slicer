@@ -2,14 +2,17 @@
 
 use cr30_core::gcode::fmt_time;
 use cr30_core::settings::ProcessSettings;
-use cr30_core::{Mesh, Settings};
+use cr30_core::{Mesh, Plate, PlateObject, Settings};
 use std::path::PathBuf;
 
 const HELP: &str = "\
 cr30-slice: belt-native slicer for the Creality CR-30
 
 USAGE:
-  cr30-slice <model.stl|model.3mf> [options]
+  cr30-slice <model.stl|model.3mf> [more models...] [options]
+
+  Several models are arranged on the belt together. A 3MF project saved by
+  CR30 Slicer keeps its placement, per-object settings, paint and profile.
 
 OPTIONS:
   -o, --output <file>      G-code output (default: <model>.gcode)
@@ -19,6 +22,11 @@ OPTIONS:
   --infill <percent>       Infill density, e.g. 15
   --walls <n>              Wall count
   --supports               Enable belt supports
+  --tree                   Tree supports (implies --supports)
+  --adaptive               Adaptive layer height
+  --arcs                   Arc fitting (G2/G3); Klipper needs [gcode_arcs]
+  --material <name>        pla | silk | petg | tpu | abs | asa
+  --save-project <file>    Also save a 3MF project (models + settings)
   --copies <n>             Print n copies one after another down the belt
   --rotate <axis>:<deg>    Rotate the model, e.g. x:90 (repeatable)
   --scale <factor>         Uniform scale
@@ -41,7 +49,8 @@ fn run() -> Result<(), String> {
         return Ok(());
     }
     let mut settings = Settings::default();
-    let mut input: Option<PathBuf> = None;
+    let mut inputs: Vec<PathBuf> = Vec::new();
+    let mut project_out: Option<PathBuf> = None;
     let mut output: Option<PathBuf> = None;
     let mut rotations: Vec<(usize, f64)> = Vec::new();
     let mut scale: f64 = 1.0;
@@ -70,6 +79,25 @@ fn run() -> Result<(), String> {
             "--infill" => settings.process.infill_density = parse::<f64>(&next(&mut i)?)? / 100.0,
             "--walls" => settings.process.wall_count = parse(&next(&mut i)?)?,
             "--supports" => settings.process.support_enabled = true,
+            "--tree" => {
+                settings.process.support_enabled = true;
+                settings.process.support_style = cr30_core::settings::SupportStyle::Tree;
+            }
+            "--adaptive" => settings.process.adaptive_layers = true,
+            "--arcs" => settings.printer.arc_fitting = true,
+            "--save-project" => project_out = Some(next(&mut i)?.into()),
+            "--material" => {
+                use cr30_core::settings::MaterialSettings as M;
+                settings.material = match next(&mut i)?.to_ascii_lowercase().as_str() {
+                    "pla" => M::pla(),
+                    "silk" | "silk-pla" => M::silk_pla(),
+                    "petg" => M::petg(),
+                    "tpu" => M::tpu(),
+                    "abs" => M::abs(),
+                    "asa" => M::asa(),
+                    other => return Err(format!("unknown material {other}")),
+                }
+            }
             "--copies" => settings.process.copies = parse(&next(&mut i)?)?,
             "--scale" => scale = parse(&next(&mut i)?)?,
             "--rotate" => {
@@ -91,28 +119,71 @@ fn run() -> Result<(), String> {
                 return Ok(());
             }
             other if other.starts_with('-') => return Err(format!("unknown option {other}")),
-            other => input = Some(other.into()),
+            other => inputs.push(other.into()),
         }
         i += 1;
     }
-    let input = input.ok_or("no input model given")?;
-    let mut mesh = Mesh::load(&input).map_err(|e| format!("{}: {e}", input.display()))?;
-    if (scale - 1.0).abs() > 1e-9 {
-        mesh.scale([scale; 3]);
+    if inputs.is_empty() {
+        return Err("no input model given".into());
     }
-    for (axis, deg) in rotations {
-        mesh.rotate(axis, deg);
+    let mut plate = Plate::default();
+    let mut placed = true;
+    for input in &inputs {
+        let is_3mf = input.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("3mf"));
+        if is_3mf {
+            let data = std::fs::read(input).map_err(|e| format!("{}: {e}", input.display()))?;
+            let proj = cr30_core::project::load_3mf(&data).map_err(|e| format!("{}: {e}", input.display()))?;
+            match proj.settings {
+                // A CR30 project: keep its placement and (unless -c was given) its profile.
+                Some(ps) if inputs.len() == 1 => {
+                    if !args.iter().any(|a| a == "-c" || a == "--config") {
+                        settings = ps;
+                    }
+                }
+                _ => placed = false,
+            }
+            plate.objects.extend(proj.plate.objects);
+        } else {
+            let mesh = Mesh::load(input).map_err(|e| format!("{}: {e}", input.display()))?;
+            let name = input.file_stem().and_then(|s| s.to_str()).unwrap_or("Object").to_string();
+            plate.objects.push(PlateObject::new(name, mesh));
+            placed = false;
+        }
     }
-    mesh.place_on_belt(settings.printer.bed_width);
-    let b = mesh.bounds().size();
-    eprintln!(
-        "model: {} triangles, {:.1} x {:.1} x {:.1} mm",
-        mesh.triangles.len(),
-        b[0],
-        b[1],
-        b[2]
-    );
-    let res = cr30_core::slice(&mesh, &settings, &|f, msg| {
+    let transformed = (scale - 1.0).abs() > 1e-9 || !rotations.is_empty();
+    for o in &mut plate.objects {
+        if (scale - 1.0).abs() > 1e-9 {
+            o.mesh.scale([scale; 3]);
+        }
+        for (axis, deg) in &rotations {
+            o.mesh.rotate(*axis, *deg);
+        }
+    }
+    if !placed || transformed {
+        if plate.objects.len() == 1 {
+            plate.objects[0].mesh.place_on_belt(settings.printer.bed_width);
+        } else {
+            plate.arrange(settings.printer.bed_width, 10.0);
+        }
+    }
+    for o in &plate.objects {
+        let b = o.mesh.bounds().size();
+        eprintln!(
+            "{}: {} triangles, {:.1} x {:.1} x {:.1} mm",
+            o.name,
+            o.mesh.triangles.len(),
+            b[0],
+            b[1],
+            b[2]
+        );
+    }
+    if let Some(pp) = &project_out {
+        let bytes = cr30_core::project::save_3mf(&plate, &settings).map_err(|e| e.to_string())?;
+        std::fs::write(pp, bytes).map_err(|e| format!("{}: {e}", pp.display()))?;
+        eprintln!("saved project {}", pp.display());
+    }
+    let input = &inputs[0];
+    let res = cr30_core::slice_plate(&plate, &settings, &|f, msg| {
         let _ = (f, msg);
     })?;
     for w in &res.warnings {
