@@ -339,6 +339,8 @@ mod tests {
             let c = build(kind, &s);
             let r = slice_plate(&c.plate, &s, &|_, _| {}).unwrap_or_else(|e| panic!("{kind:?}: {e}"));
             assert!(r.stats.filament_mm > 50.0, "{kind:?}");
+            // The test pieces lean with the gantry but never touch.
+            assert!(!r.warnings.iter().any(|w| w.contains("overlap")), "{kind:?}: {:?}", r.warnings);
             let changes = r.gcode.matches("; calibration:").count();
             assert_eq!(changes, c.plate.changes.len(), "{kind:?}");
             assert!(!c.instructions.is_empty());
@@ -348,6 +350,16 @@ mod tests {
         let r = slice_plate(&c.plate, &s, &|_, _| {}).unwrap();
         let temps: Vec<&str> = r.gcode.lines().filter(|l| l.starts_with("M104 S2")).collect();
         assert!(temps.len() >= 7, "{temps:?}");
+    }
+
+    #[test]
+    fn real_overlaps_still_warn() {
+        let s = Settings::default();
+        let mut c = build(CalibrationKind::Retraction, &s);
+        let twin = c.plate.objects[0].clone();
+        c.plate.objects.push(twin);
+        let r = slice_plate(&c.plate, &s, &|_, _| {}).unwrap();
+        assert!(r.warnings.iter().any(|w| w.contains("overlap")), "{:?}", r.warnings);
     }
 
     #[test]

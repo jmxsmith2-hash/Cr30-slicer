@@ -290,11 +290,33 @@ pub fn slice_plate(plate: &Plate, s: &Settings, progress: Progress) -> Result<Sl
             s.material.filament_type
         ));
     }
-    // Overlapping objects would print on top of each other.
+    // Overlapping objects would print on top of each other. Boxes are
+    // checked in the world and in belt (machine) space: parts that lean with
+    // the gantry, like the calibration blocks, have overlapping world boxes
+    // but are clearly apart along the belt.
+    let machine_bounds: Vec<([f64; 3], [f64; 3])> = objects
+        .iter()
+        .map(|o| {
+            let mut lo = [f64::MAX; 3];
+            let mut hi = [f64::MIN; 3];
+            for v in &o.mesh.vertices {
+                let m = t.world_to_machine(*v);
+                for k in 0..3 {
+                    lo[k] = lo[k].min(m[k]);
+                    hi[k] = hi[k].max(m[k]);
+                }
+            }
+            (lo, hi)
+        })
+        .collect();
+    let apart = |a: usize, b: usize| {
+        let ((plo, phi), (qlo, qhi)) = (machine_bounds[a], machine_bounds[b]);
+        (0..3).any(|k| plo[k] >= qhi[k] - 0.01 || qlo[k] >= phi[k] - 0.01)
+    };
     for a in 0..objects.len() {
         for b in a + 1..objects.len() {
             let (p, q) = (objects[a].mesh.bounds(), objects[b].mesh.bounds());
-            if (0..3).all(|k| p.min[k] < q.max[k] - 0.01 && q.min[k] < p.max[k] - 0.01) {
+            if (0..3).all(|k| p.min[k] < q.max[k] - 0.01 && q.min[k] < p.max[k] - 0.01) && !apart(a, b) {
                 warnings.push(format!("{} and {} overlap. Use Arrange to space them out.", objects[a].name, objects[b].name));
             }
         }

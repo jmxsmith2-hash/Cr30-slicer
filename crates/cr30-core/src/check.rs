@@ -422,6 +422,9 @@ pub fn check_gcode(gcode: &str, s: &Settings) -> CheckReport {
                     if e > retracted + 1.0 {
                         iss.add(Severity::Warning, ln, format!("Pushes {e:.2} mm of filament without moving"));
                     }
+                    // Undoing a retraction uses no new filament; only a push
+                    // beyond it (a prime) does.
+                    rep.filament_mm += (e - retracted).max(0.0);
                     retracted = (retracted - e).max(0.0);
                 } else {
                     rep.extrusions += 1;
@@ -479,7 +482,11 @@ pub fn check_gcode(gcode: &str, s: &Settings) -> CheckReport {
                     }
                     // Flow the hotend has to melt.
                     let flow = area * feed / 60.0;
-                    rep.peak_flow = rep.peak_flow.max(flow);
+                    // E is rounded in the file, so on very short moves the
+                    // flow worked out from it is meaningless.
+                    if len >= 0.2 {
+                        rep.peak_flow = rep.peak_flow.max(flow);
+                    }
                     if flow > s.material.max_volumetric_flow * 1.15 + 0.2 && len > 1.0 {
                         iss.add(
                             Severity::Warning,
@@ -487,8 +494,8 @@ pub fn check_gcode(gcode: &str, s: &Settings) -> CheckReport {
                             format!("Asks for {flow:.1} mm³/s, more than the {:.0} mm³/s the hotend can melt", s.material.max_volumetric_flow),
                         );
                     }
+                    rep.filament_mm += e;
                 }
-                rep.filament_mm += e;
             } else if e < 0.0 {
                 retracted += -e;
                 if -e > 8.0 {
@@ -582,6 +589,19 @@ mod tests {
         let r = check_gcode(&g, &st);
         assert!(r.issues.iter().any(|i| i.message.contains("Klipper command")), "{r}");
         assert!(r.issues.iter().any(|i| i.message.contains("too much plastic")), "{r}");
+    }
+
+    #[test]
+    fn retractions_are_not_filament() {
+        // 0.35 mm printed, a 5 mm Bowden retract and unretract, 0.35 mm more.
+        let g = format!(
+            "{START}G1 Z0.28 F300\nG1 X10 Y5 F6000\nG1 X20 Y5 E0.35 F1800\nG1 E-5 F2400\nG0 X10 Y8 F6000\nG1 E5 F2400\nG1 X20 Y8 E0.35 F1800\n{END}"
+        );
+        let r = check_gcode(&g, &s());
+        assert!((r.filament_mm - (8.0 + 0.7)).abs() < 1e-6, "{}", r.filament_mm);
+        // A tiny move with a rounded E does not count towards the peak flow.
+        let g = format!("{START}G1 Z0.28 F300\nG1 X10 Y5 F6000\nG1 X10.001 Y5 E0.00007 F6000\n{END}");
+        assert!(check_gcode(&g, &s()).peak_flow < 5.0);
     }
 
     #[test]
