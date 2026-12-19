@@ -158,6 +158,33 @@ where
     (meshes, at)
 }
 
+/// Two identical bars side by side in the middle of the belt, one with plain
+/// infill and one with wavy infill, to compare by snapping them.
+pub fn wavy_test(s: &Settings) -> Calibration {
+    let bed = s.printer.bed_width;
+    let g = s.printer.gantry_angle;
+    let (w, len, h, gap) = (16.0, 60.0, 16.0, 8.0);
+    let mut plate = Plate::default();
+    for (k, wavy) in [false, true].into_iter().enumerate() {
+        let x0 = bed * 0.5 - w - gap * 0.5 + k as f64 * (w + gap);
+        let name = if wavy { "Wavy infill" } else { "Plain infill" };
+        let mut o = PlateObject::new(name.to_string(), layer_block(x0, w, 1.0, len, h, g));
+        o.overrides.wavy_infill = Some(wavy);
+        o.overrides.wall_count = Some(2);
+        o.overrides.top_layers = Some(3);
+        o.overrides.bottom_layers = Some(3);
+        o.overrides.infill_density = Some(0.2);
+        plate.objects.push(o);
+    }
+    let instructions = format!(
+        "Wavy infill test: two identical {len:.0} x {w:.0} x {h:.0} mm bars side by side along the belt, \
+         2 walls and 20% infill. The one on the X=0 side (left, facing the printer) has plain infill, \
+         the other wavy infill. Once cool, snap each one the same way (over a table edge, or in a vice) \
+         and compare how hard they were to break and how the break looks."
+    );
+    Calibration { plate, instructions, values: Vec::new() }
+}
+
 pub fn build(kind: CalibrationKind, s: &Settings) -> Calibration {
     let g = s.printer.gantry_angle;
     let bed = s.printer.bed_width;
@@ -315,6 +342,59 @@ pub fn belt_scale_from_length(current: f64, nominal: f64, measured: f64) -> f64 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn wavy_infill_rides_the_belt_within_its_limits() {
+        let s = Settings::default();
+        let c = wavy_test(&s);
+        let r = slice_plate(&c.plate, &s, &|_, _| {}).unwrap();
+        let chk = crate::check::check_gcode(&r.gcode, &s);
+        assert!(chk.passed(), "{chk}");
+        assert!(r.gcode.contains(";WAVY A="));
+        // Inside wavy blocks the belt stays within the wave height of the
+        // layer, never moves faster than the belt can, and every block ends
+        // back at the layer.
+        let (mut x, mut y, mut z, mut f) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+        let (mut layer, mut amp, mut wavy) = (0.0f64, 0.0f64, false);
+        let mut moved = 0.0f64;
+        for l in r.gcode.lines() {
+            if let Some(a) = l.strip_prefix(";WAVY A=") {
+                amp = a.trim().parse().unwrap();
+                wavy = true;
+                continue;
+            }
+            if l.starts_with(";TYPE") || l.starts_with(";LAYER_CHANGE") {
+                if wavy {
+                    assert!((z - layer).abs() < 1e-3, "wavy block ended off the layer: {z} vs {layer}");
+                }
+                wavy = false;
+            }
+            if !(l.starts_with("G1") || l.starts_with("G0")) {
+                continue;
+            }
+            let v = |c: char| l.split(';').next().unwrap().split_whitespace().find(|w| w.starts_with(c)).map(|w| w[1..].parse::<f64>().unwrap());
+            let (nx, ny, nz) = (v('X').unwrap_or(x), v('Y').unwrap_or(y), v('Z').unwrap_or(z));
+            if let Some(nf) = v('F') {
+                f = nf / 60.0;
+            }
+            if v('Z').is_some() && v('X').is_none() && v('Y').is_none() {
+                layer = nz;
+            }
+            if wavy && v('X').is_some() {
+                assert!((nz - layer).abs() <= amp + 1e-3, "{l}: {} off the layer, wave height {amp}", nz - layer);
+                let len = ((nx - x).powi(2) + (ny - y).powi(2) + (nz - z).powi(2)).sqrt();
+                if len > 0.0 {
+                    assert!(f * (nz - z).abs() / len <= crate::check::BELT_MAX_SPEED + 0.01, "{l}: belt too fast");
+                }
+                moved = moved.max((nz - layer).abs());
+            }
+            (x, y, z) = (nx, ny, nz);
+        }
+        assert!(moved > 0.05, "the wave never reached any height: {moved}");
+        // The plain bar has no wavy lines.
+        let plain_x = s.printer.bed_width * 0.5 - 4.0;
+        assert!(!r.gcode.lines().skip_while(|l| !l.starts_with(";WAVY")).take(3).any(|l| l.starts_with("G1 X") && l[4..].split_whitespace().next().unwrap().parse::<f64>().unwrap() < plain_x));
+    }
+
     use super::*;
     use crate::pipeline::slice_plate;
 

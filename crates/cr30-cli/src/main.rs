@@ -35,6 +35,8 @@ OPTIONS:
   --brim <type>            outer | ears (mouse ears at the corners) | none
   --scarf                  Scarf seams (seam tapers in, nearly invisible)
   --fuzzy                  Fuzzy skin on outer walls
+  --wavy                   Wavy infill (the belt rides back and forth under it)
+  --wavy-test              Slice two test bars, plain vs wavy infill, side by side
   --calibrate <test>       Slice a calibration print instead of a model:
                            flow | pa | temp | retraction | belt
   --no-repair              Don't repair the meshes on load
@@ -66,6 +68,7 @@ fn run() -> Result<(), String> {
     let mut rotations: Vec<(usize, f64)> = Vec::new();
     let mut scale: f64 = 1.0;
     let mut calibrate: Option<cr30_core::calibration::CalibrationKind> = None;
+    let mut wavy_test = false;
     let mut repair = true;
     let mut i = 0;
     let next = |i: &mut usize| -> Result<String, String> {
@@ -143,6 +146,8 @@ fn run() -> Result<(), String> {
             }
             "--scarf" => settings.process.scarf_seam = true,
             "--fuzzy" => settings.process.fuzzy_skin = true,
+            "--wavy" => settings.process.wavy_infill = true,
+            "--wavy-test" => wavy_test = true,
             "--calibrate" => {
                 let v = next(&mut i)?;
                 calibrate = Some(
@@ -191,14 +196,20 @@ fn run() -> Result<(), String> {
         }
         i += 1;
     }
-    if let Some(kind) = calibrate {
-        let cal = cr30_core::calibration::build(kind, &settings);
+    let job = if wavy_test {
+        Some((cr30_core::calibration::wavy_test(&settings), "wavy-infill-test".to_string()))
+    } else {
+        calibrate.map(|kind| {
+            let name = kind.label().to_ascii_lowercase().replace([' ', '&'], "-").replace("--", "-");
+            (cr30_core::calibration::build(kind, &settings), name)
+        })
+    };
+    if let Some((cal, name)) = job {
         eprintln!("{}\n", cal.instructions);
         let res = cr30_core::slice_plate(&cal.plate, &settings, &|_, _| {})?;
         for w in &res.warnings {
             eprintln!("warning: {w}");
         }
-        let name = kind.label().to_ascii_lowercase().replace([' ', '&'], "-").replace("--", "-");
         let out = output.unwrap_or_else(|| PathBuf::from(format!("calibration-{name}.gcode")));
         std::fs::write(&out, &res.gcode).map_err(|e| format!("{}: {e}", out.display()))?;
         eprintln!("print time ~{}, wrote {}", fmt_time(res.stats.time_s), out.display());

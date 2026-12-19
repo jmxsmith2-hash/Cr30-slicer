@@ -570,6 +570,9 @@ fn build_island(obj: &ObjectLayers, t: &BeltTransform, i: usize, regions: &Layer
             for l in lines {
                 let mut e = ExtrusionPath::new(Role::SparseInfill, l, false, w);
                 e.initial = initial;
+                if p.wavy_infill && !initial {
+                    e.wave = Some([p.wavy_infill_amplitude.clamp(0.0, 0.5), p.wavy_infill_wavelength.max(2.0)]);
+                }
                 fills.push(e);
             }
         }

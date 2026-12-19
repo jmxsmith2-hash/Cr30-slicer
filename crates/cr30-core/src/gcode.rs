@@ -238,6 +238,7 @@ impl<'a> Writer<'a> {
         speed_factor: f64,
         layer_initial: bool,
         lz: LayerZ,
+        grid: Option<&EdgeGrid>,
     ) {
         let s = self.s;
         let p = &s.process;
@@ -354,40 +355,80 @@ impl<'a> Writer<'a> {
             }
         };
         let band = p.belt_contact_band;
+        // Wavy infill: the belt follows a gentle egg-crate wave, the same in
+        // every layer, faded out near walls and at both ends of the line so
+        // the path starts and ends at the layer.
+        let wave = match path.wave {
+            Some([frac, lambda]) if path.role == Role::SparseInfill && !initial && lz.step > 0.0 && frac > 0.0 => {
+                Some((frac.min(0.5) * lz.step, lambda.max(2.0)))
+            }
+            _ => None,
+        };
+        let total_len: f64 = seq.windows(2).map(|w| dist(w[0].0, w[1].0)).sum();
+        let wall_band = p.wall_count as f64 * p.line_width;
+        let wave_z = |q: Point, at: f64| -> f64 {
+            let Some((amp, lambda)) = wave else { return lz.top };
+            let fade = (lambda * 0.125).max(1.0);
+            let mut t = (at.min(total_len - at) / fade).clamp(0.0, 1.0);
+            if let Some(g) = grid {
+                let d = g.nearest_edge(q, wall_band + fade);
+                t = t.min(((d - wall_band) / fade).clamp(0.0, 1.0));
+            }
+            let t = t * t * (3.0 - 2.0 * t);
+            let k = std::f64::consts::TAU / lambda;
+            lz.top + amp * t * (k * q[0]).sin() * (k * q[1]).sin()
+        };
+        let piece = wave.map(|(_, l)| (l / 16.0).clamp(0.25, 1.0));
         // Work out every segment first, then write them (arcs need look-ahead).
         let mut segs: Vec<Seg> = Vec::with_capacity(seq.len());
         let mut arc = 0.0;
+        let mut prev_z = lz.top;
         for j in 0..seq.len() - 1 {
-            let (a, orig) = seq[j];
-            let b = seq[j + 1].0;
-            let d = dist(a, b);
-            if d < 1e-5 {
+            let (a0, orig) = seq[j];
+            let b0 = seq[j + 1].0;
+            let d0 = dist(a0, b0);
+            if d0 < 1e-5 {
                 continue;
             }
-            let (ramp_flow, z) = ramp(arc + d * 0.5, arc + d);
-            arc += d;
-            let area = seg_area(orig.min(pts.len() - 1));
-            let mut v = speed;
-            // Volumetric limit: never ask the hotend for more plastic than it can melt.
-            if area > 0.0 && slowable {
-                v = v.min(m.max_volumetric_flow / area);
-            }
-            if slowable {
-                v = (v * speed_factor).max(m.min_print_speed.min(v));
-            }
-            let mut flow_mul = ramp_flow;
-            if a[1] < band && b[1] < band {
-                // Lines touching the belt: this is what holds the part down.
-                v = v.min(p.belt_contact_speed);
-                flow_mul *= p.belt_contact_flow;
-            }
-            if let Some(ov) = &path.overhang {
-                if ov.get(orig).copied().unwrap_or(false) {
-                    v = v.min(p.overhang_speed);
+            let n = piece.map(|pc| (d0 / pc).ceil().max(1.0) as usize).unwrap_or(1);
+            for k in 0..n {
+                let lerp = |t: f64| [a0[0] + (b0[0] - a0[0]) * t, a0[1] + (b0[1] - a0[1]) * t];
+                let (a, b) = (lerp(k as f64 / n as f64), lerp((k + 1) as f64 / n as f64));
+                let d = d0 / n as f64;
+                let (ramp_flow, mut z) = ramp(arc + d * 0.5, arc + d);
+                arc += d;
+                if wave.is_some() {
+                    z = wave_z(b, arc);
                 }
+                let area = seg_area(orig.min(pts.len() - 1));
+                let mut v = speed;
+                // Volumetric limit: never ask the hotend for more plastic than it can melt.
+                if area > 0.0 && slowable {
+                    v = v.min(m.max_volumetric_flow / area);
+                }
+                if slowable {
+                    v = (v * speed_factor).max(m.min_print_speed.min(v));
+                }
+                // The belt has to keep up with the wave.
+                let slope = (z - prev_z).abs() * lz.zsign.abs() / d;
+                if slope > 1e-9 {
+                    v = v.min(crate::check::BELT_MAX_SPEED * 0.95 / slope);
+                }
+                prev_z = z;
+                let mut flow_mul = ramp_flow;
+                if a[1] < band && b[1] < band {
+                    // Lines touching the belt: this is what holds the part down.
+                    v = v.min(p.belt_contact_speed);
+                    flow_mul *= p.belt_contact_flow;
+                }
+                if let Some(ov) = &path.overhang {
+                    if ov.get(orig).copied().unwrap_or(false) {
+                        v = v.min(p.overhang_speed);
+                    }
+                }
+                let e = d * area * flow_mul * fil_per_mm3;
+                segs.push(Seg { from: a, to: b, d, e, f: (v * 60.0).round(), z });
             }
-            let e = d * area * flow_mul * fil_per_mm3;
-            segs.push(Seg { from: a, to: b, d, e, f: (v * 60.0).round(), z });
         }
         let seq: Vec<Point> = seq.into_iter().map(|q| q.0).collect();
         let mut cur_z = lz.top;
@@ -395,7 +436,11 @@ impl<'a> Writer<'a> {
             // Tells the self-check that the thin ramp lines are on purpose.
             self.line(";SCARF");
         }
-        let arcs = s.printer.arc_fitting && path.role != Role::Ironing && segs.len() >= 3;
+        if let Some((amp, _)) = wave {
+            // Tells the self-check that the belt runs back on purpose, by at most this much.
+            self.line(&format!(";WAVY A={:.4}", amp * lz.zsign.abs()));
+        }
+        let arcs = s.printer.arc_fitting && path.role != Role::Ironing && segs.len() >= 3 && wave.is_none();
         let mut cur_f = -1.0;
         let mut j = 0;
         while j < segs.len() {
@@ -782,7 +827,7 @@ pub fn write_gcode(
             };
             w.set_fan(fan);
             let (v, a) = role_speed_accel(s, path.role);
-            w.extrude_path(path, layer.height, v, a, factor, layer_initial, LayerZ { top, step: layer.step, zsign });
+            w.extrude_path(path, layer.height, v, a, factor, layer_initial, LayerZ { top, step: layer.step, zsign }, grid.as_ref());
         }
         w.retract();
     }

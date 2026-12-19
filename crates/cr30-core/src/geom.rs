@@ -369,6 +369,27 @@ impl EdgeGrid {
         &self.shapes
     }
 
+    /// Distance from `p` to the nearest boundary edge, or `max` if none is
+    /// that close.
+    pub fn nearest_edge(&self, p: Point, max: f64) -> f64 {
+        if self.edges.is_empty() {
+            return max;
+        }
+        let r = (max / self.cell).ceil() as i64;
+        let cx = ((p[0] - self.origin[0]) / self.cell).floor() as i64;
+        let cy = ((p[1] - self.origin[1]) / self.cell).floor() as i64;
+        let mut best = max;
+        for y in (cy - r).max(0)..=(cy + r).min(self.ny as i64 - 1) {
+            for x in (cx - r).max(0)..=(cx + r).min(self.nx as i64 - 1) {
+                for &ei in &self.cells[y as usize * self.nx + x as usize] {
+                    let (a, b) = self.edges[ei as usize];
+                    best = best.min(seg_dist(p, a, b));
+                }
+            }
+        }
+        best
+    }
+
     /// Distance from `p` along the unit vector `dir` to the first boundary
     /// edge, if there is one within `max`.
     pub fn ray_hit(&self, p: Point, dir: Point, max: f64) -> Option<f64> {

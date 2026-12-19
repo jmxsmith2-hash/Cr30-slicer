@@ -590,6 +590,18 @@ pub struct ProcessSettings {
     pub ironing_flow: f64,
     pub ironing_speed: f64,
 
+    /// Wavy infill: sparse infill rides back and forth along the belt in a
+    /// gentle egg-crate wave, the same in every layer, so the layers nest
+    /// into each other instead of lying flat on one another. The waves fade
+    /// out near walls and at the ends of each line, and those lines slow
+    /// down so the belt never has to move faster than it can.
+    pub wavy_infill: bool,
+    /// Wave height either side of the layer, as a fraction of the layer's
+    /// step along the belt (0..0.5).
+    pub wavy_infill_amplitude: f64,
+    /// Distance between wave crests, mm.
+    pub wavy_infill_wavelength: f64,
+
     // seams
     /// Scarf seam: outer loops start thin and ramp up to full flow over
     /// `scarf_length`, then the end tapers off over the ramp, hiding the seam.
@@ -685,6 +697,9 @@ impl Default for ProcessSettings {
             ironing: false,
             ironing_flow: 0.12,
             ironing_speed: 40.0,
+            wavy_infill: false,
+            wavy_infill_amplitude: 0.4,
+            wavy_infill_wavelength: 10.0,
             scarf_seam: false,
             scarf_length: 10.0,
             scarf_start_height: 0.0,
@@ -772,6 +787,7 @@ pub struct ObjectOverrides {
     pub flow_ratio: Option<f64>,
     pub fuzzy_skin: Option<bool>,
     pub scarf_seam: Option<bool>,
+    pub wavy_infill: Option<bool>,
 }
 
 impl ObjectOverrides {
@@ -810,6 +826,9 @@ impl ObjectOverrides {
         }
         if let Some(v) = self.scarf_seam {
             q.scarf_seam = v;
+        }
+        if let Some(v) = self.wavy_infill {
+            q.wavy_infill = v;
         }
         q
     }

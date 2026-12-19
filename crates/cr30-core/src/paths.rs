@@ -80,11 +80,14 @@ pub struct ExtrusionPath {
     pub initial: bool,
     /// Per-point line width for variable-width paths (len = points).
     pub widths: Option<Vec<f64>>,
+    /// Wavy infill: (amplitude as a fraction of the layer's belt step,
+    /// wavelength in mm). The G-code writer moves the belt along the wave.
+    pub wave: Option<[f64; 2]>,
 }
 
 impl ExtrusionPath {
     pub fn new(role: Role, points: Vec<Point>, closed: bool, width: f64) -> Self {
-        ExtrusionPath { role, points, closed, width, flow: 1.0, overhang: None, initial: false, widths: None }
+        ExtrusionPath { role, points, closed, width, flow: 1.0, overhang: None, initial: false, widths: None, wave: None }
     }
 
     /// Open path whose width changes along its length.

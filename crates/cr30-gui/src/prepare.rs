@@ -380,6 +380,7 @@ impl App {
             c |= ov_row(ui, "Seam", &mut ov.seam, p.seam, |ui, x| combo_box(ui, "ov_seam", x, SEAM_OPTS));
             c |= ov_row(ui, "Scarf seam", &mut ov.scarf_seam, p.scarf_seam, |ui, x| toggle(ui, x));
             c |= ov_row(ui, "Ironing", &mut ov.ironing, p.ironing, |ui, x| toggle(ui, x));
+            c |= ov_row(ui, "Wavy infill", &mut ov.wavy_infill, p.wavy_infill, |ui, x| toggle(ui, x));
             c |= ov_row(ui, "Fuzzy skin", &mut ov.fuzzy_skin, p.fuzzy_skin, |ui, x| toggle(ui, x));
             c |= ov_row(ui, "Flow ratio", &mut ov.flow_ratio, flow, |ui, x| ui.add(egui::DragValue::new(x).range(0.5..=1.5).speed(0.005).max_decimals(3)).changed());
             ui.label(RichText::new("Switched-on settings replace the profile for this object only.").size(11.5).color(theme::MUTED));
@@ -723,6 +724,12 @@ impl App {
             let p = &mut s.process;
             f.pct(ui, "Infill density", &mut p.infill_density, 0.0..=100.0, "%");
             f.combo(ui, "Infill pattern", &mut p.infill_pattern, INFILL_OPTS);
+            f.check(ui, "Wavy infill", &mut p.wavy_infill, "");
+            if p.wavy_infill {
+                f.pct(ui, "Wave height", &mut p.wavy_infill_amplitude, 0.0..=50.0, "% of layer");
+                f.num(ui, "Wave length", &mut p.wavy_infill_wavelength, 4.0..=40.0, 0.5, "mm");
+                f.note(ui, "The belt rides back and forth under the infill so layers nest together. Those lines slow down to stay within the belt's 5 mm/s.");
+            }
             if p.infill_pattern == InfillPattern::Lightning {
                 f.num(ui, "Lightning branch angle", &mut p.lightning_angle, 10.0..=80.0, 1.0, "°");
                 f.note(ui, "Lightning only holds up top surfaces: use it for looks, not strength.");

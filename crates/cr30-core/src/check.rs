@@ -205,6 +205,9 @@ pub fn check_gcode(gcode: &str, s: &Settings) -> CheckReport {
     let mut ctype = String::new();
     // Inside a scarf-seam loop, whose ends taper off on purpose.
     let mut scarf = false;
+    // Inside wavy infill: the belt may run back to this position (belt
+    // direction already applied), but no further.
+    let mut wavy_floor: Option<f64> = None;
 
     for (n, raw) in gcode.lines().enumerate() {
         let ln = n + 1;
@@ -220,9 +223,14 @@ pub fn check_gcode(gcode: &str, s: &Settings) -> CheckReport {
         } else if let Some(v) = comment.strip_prefix("TYPE:") {
             ctype = v.trim().to_string();
             scarf = false;
+            wavy_floor = None;
         } else if comment == "SCARF" {
             scarf = true;
+        } else if let Some(v) = comment.strip_prefix("WAVY A=") {
+            let a: f64 = v.trim().parse().unwrap_or(0.0);
+            wavy_floor = Some(pos[2] * belt_sign - a.abs() - 1e-4);
         } else if comment == "LAYER_CHANGE" {
+            wavy_floor = None;
             if !first_layer_seen {
                 first_layer_seen = true;
                 primed = rep.extrusions > 0;
@@ -397,7 +405,8 @@ pub fn check_gcode(gcode: &str, s: &Settings) -> CheckReport {
         // The belt.
         let dz = target[2] - pos[2];
         if dz.abs() > 1e-9 {
-            if dz * belt_sign < -1e-6 {
+            let wavy_ok = wavy_floor.is_some_and(|f| target[2] * belt_sign >= f);
+            if dz * belt_sign < -1e-6 && !wavy_ok {
                 iss.add(Severity::Error, ln, format!("The belt moves backwards by {:.3} mm (into the print)", dz.abs()));
             }
             let xy = ((target[0] - pos[0]).powi(2) + (target[1] - pos[1]).powi(2)).sqrt();
