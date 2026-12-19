@@ -146,7 +146,7 @@ impl Default for PrinterSettings {
             filament_diameter: 1.75,
             max_accel: 3000.0,
             max_speed: 300.0,
-            travel_speed: 250.0,
+            travel_speed: 150.0, // a stock CR-30 grinds and skips at 250
             travel_accel: 3000.0,
             square_corner_velocity: 5.0,
             bowden: true,
