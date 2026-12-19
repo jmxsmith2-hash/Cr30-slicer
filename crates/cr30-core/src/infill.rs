@@ -2,7 +2,7 @@
 //! centre-line boundary of the fill.
 
 use crate::geom::{dist, scanline_fill, EdgeGrid, Point, Shapes};
-use std::collections::HashMap;
+use crate::geom::HashMap;
 
 /// Parallel lines at `angle`, joined into zig-zags where the connection
 /// stays inside the region (fewer travels and retractions).
@@ -38,7 +38,7 @@ pub fn rectilinear_phase(region: &Shapes, angle: f64, spacing: f64, phase: f64, 
     let mut lines: Vec<(i64, [Point; 2])> = segs.iter().map(|sg| (key(sg[0]), *sg)).collect();
     lines.sort_by(|a, b| a.0.cmp(&b.0));
     let grid = EdgeGrid::new(region, (spacing * 4.0).max(1.0));
-    let mut by_key: HashMap<i64, Vec<usize>> = HashMap::new();
+    let mut by_key: HashMap<i64, Vec<usize>> = HashMap::default();
     for (j, (k, _)) in lines.iter().enumerate() {
         by_key.entry(*k).or_default().push(j);
     }
@@ -134,7 +134,7 @@ pub fn gyroid(region: &Shapes, z: f64, spacing: f64) -> Vec<Vec<Point>> {
         let t = a / (a - b);
         [x0 + (i as f64 + t * dx) * res, y0 + (j as f64 + t * dy) * res]
     };
-    let mut adj: HashMap<usize, Vec<usize>> = HashMap::new();
+    let mut adj: HashMap<usize, Vec<usize>> = HashMap::default();
     for j in 0..ny - 1 {
         for i in 0..nx - 1 {
             let v = [f[j * nx + i], f[j * nx + i + 1], f[(j + 1) * nx + i + 1], f[(j + 1) * nx + i]];
@@ -173,7 +173,7 @@ pub fn gyroid(region: &Shapes, z: f64, spacing: f64) -> Vec<Vec<Point>> {
     }
     // Chain edges into polylines.
     let mut polylines = Vec::new();
-    let mut visited: HashMap<usize, bool> = HashMap::new();
+    let mut visited: HashMap<usize, bool> = HashMap::default();
     let ends: Vec<usize> = adj.iter().filter(|(_, v)| v.len() == 1).map(|(k, _)| *k).collect();
     let all: Vec<usize> = adj.keys().copied().collect();
     for start in ends.into_iter().chain(all) {

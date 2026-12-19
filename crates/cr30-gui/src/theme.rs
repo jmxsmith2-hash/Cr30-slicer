@@ -69,6 +69,9 @@ pub fn install(ctx: &egui::Context) {
     style.spacing.combo_width = 150.0;
     style.spacing.icon_width = 16.0;
     style.spacing.window_margin = Margin::same(16);
+    // Scroll bars take their own space instead of covering the panel edge.
+    style.spacing.scroll = egui::style::ScrollStyle::thin();
+    style.spacing.scroll.floating = false;
 
     let mut v = egui::Visuals::dark();
     v.panel_fill = PANEL;
@@ -82,6 +85,7 @@ pub fn install(ctx: &egui::Context) {
     v.selection.bg_fill = Color32::from_rgb(0x5C, 0x3A, 0x1E);
     v.selection.stroke = Stroke::new(1.0, ACCENT);
     v.warn_fg_color = WARN;
+    v.slider_trailing_fill = true;
     v.error_fg_color = BAD;
     let r = CornerRadius::same(8);
     v.widgets.noninteractive.bg_fill = PANEL;
@@ -89,7 +93,7 @@ pub fn install(ctx: &egui::Context) {
     v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, LINE);
     v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, SOFT);
     v.widgets.noninteractive.corner_radius = r;
-    v.widgets.inactive.bg_fill = RAISED;
+    v.widgets.inactive.bg_fill = HOVER;
     v.widgets.inactive.weak_bg_fill = RAISED;
     v.widgets.inactive.bg_stroke = Stroke::new(1.0, BORDER);
     v.widgets.inactive.fg_stroke = Stroke::new(1.0, TEXT);
@@ -181,8 +185,11 @@ pub fn segmented<T: PartialEq + Copy>(ui: &mut egui::Ui, value: &mut T, options:
         .inner_margin(Margin::same(3))
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.x = 3.0;
+            // Keep the options in reading order inside right-to-left rows.
+            let rtl = ui.layout().prefer_right_to_left();
             ui.horizontal(|ui| {
-                for (v, label) in options {
+                let order: Vec<&(T, &str)> = if rtl { options.iter().rev().collect() } else { options.iter().collect() };
+                for (v, label) in order {
                     let on = *value == *v;
                     let text = if on { sb(*label).color(Color32::WHITE) } else { RichText::new(*label).color(Color32::from_rgb(0xA3, 0xAB, 0xB8)) };
                     let b = egui::Button::new(text)

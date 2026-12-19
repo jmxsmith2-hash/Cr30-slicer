@@ -153,7 +153,10 @@ pub fn load_3mf(data: &[u8]) -> Result<LoadedProject, MeshError> {
         if let Ok(mut f) = zip.by_name(PROJECT_FILE) {
             let mut text = String::new();
             if f.read_to_string(&mut text).is_ok() {
-                proj = toml::from_str(&text).ok();
+                proj = toml::from_str::<ProjectFile>(&text).ok();
+                if let Some(p) = proj.as_mut() {
+                    p.settings.migrate();
+                }
             }
         }
     }

@@ -5,7 +5,7 @@ use crate::geom::{self, Contour, Point, Shapes};
 use crate::mesh::Mesh;
 use i_overlay::core::fill_rule::FillRule;
 use rayon::prelude::*;
-use std::collections::HashMap;
+use crate::geom::HashMap;
 
 /// A mesh transformed into machine space, ready to slice.
 pub struct MachineMesh {
@@ -363,7 +363,7 @@ fn slice_plane(m: &MachineMesh, tris: &[u32], z: f64) -> Vec<Contour> {
     // neighbouring triangles chain exactly.
     type Key = (u32, u32);
     let key = |a: u32, b: u32| if a < b { (a, b) } else { (b, a) };
-    let mut next: HashMap<Key, (Key, Point)> = HashMap::with_capacity(tris.len());
+    let mut next: HashMap<Key, (Key, Point)> = HashMap::with_capacity_and_hasher(tris.len(), Default::default());
     let cut = |a: u32, b: u32| -> Point {
         let pa = m.vertices[a as usize];
         let pb = m.vertices[b as usize];

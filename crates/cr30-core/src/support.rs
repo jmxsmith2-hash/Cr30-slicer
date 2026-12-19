@@ -202,7 +202,7 @@ fn split_interface(
 mod tree {
     use super::*;
     use crate::geom::{EdgeGrid, Point};
-    use std::collections::HashMap;
+    use crate::geom::HashMap;
 
     #[derive(Clone, Copy)]
     struct Node {
@@ -310,7 +310,7 @@ mod tree {
             if nodes.len() > 1 && max_move > 0.0 {
                 let cell = 8.0f64.max(spacing * 2.0);
                 let key = |q: Point| ((q[0] / cell).floor() as i64, (q[1] / cell).floor() as i64);
-                let mut grid: HashMap<(i64, i64), Vec<usize>> = HashMap::new();
+                let mut grid: HashMap<(i64, i64), Vec<usize>> = HashMap::default();
                 for (k, nd) in nodes.iter().enumerate() {
                     grid.entry(key(nd.p)).or_default().push(k);
                 }
@@ -350,7 +350,7 @@ mod tree {
                 }
                 // merge nodes closer than half a tip radius
                 let mut merged: Vec<Node> = Vec::with_capacity(nodes.len());
-                let mut mgrid: HashMap<(i64, i64), Vec<usize>> = HashMap::new();
+                let mut mgrid: HashMap<(i64, i64), Vec<usize>> = HashMap::default();
                 let mcell = r_tip.max(0.5);
                 let mkey = |q: Point| ((q[0] / mcell).floor() as i64, (q[1] / mcell).floor() as i64);
                 'outer: for nd in nodes.drain(..) {

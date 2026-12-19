@@ -530,8 +530,9 @@ impl App {
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
                     theme::caps(ui, "Process");
-                    ui.add_space((ui.available_width() - 166.0).max(0.0));
-                    theme::segmented(ui, &mut self.advanced, &[(false, "Simple"), (true, "Advanced")]);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        theme::segmented(ui, &mut self.advanced, &[(false, "Simple"), (true, "Advanced")]);
+                    });
                 });
                 ui.add_space(4.0);
             }
@@ -694,7 +695,7 @@ impl App {
             f.check(ui, "Scarf seam", &mut p.scarf_seam, "");
             if p.scarf_seam {
                 f.num(ui, "Scarf length", &mut p.scarf_length, 1.0..=50.0, 0.5, "mm");
-                f.pct(ui, "Scarf start height", &mut p.scarf_start_height, 0.0..=90.0, "% of layer");
+                f.pct(ui, "Scarf start flow", &mut p.scarf_start_height, 0.0..=90.0, "% of full");
                 f.int(ui, "Scarf steps", &mut p.scarf_steps, 2..=50);
             }
             f.check(ui, "Ironing", &mut p.ironing, "");

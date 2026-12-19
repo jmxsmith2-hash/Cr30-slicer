@@ -3,6 +3,7 @@
 pub mod belt;
 pub mod brim;
 pub mod calibration;
+pub mod check;
 pub mod gcode;
 pub mod gcode_import;
 pub mod geom;

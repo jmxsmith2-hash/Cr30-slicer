@@ -596,14 +596,17 @@ impl App {
             ("Belt used", format!("{:.0} mm", st.belt_length_mm), format!("{} cop{}", self.settings.process.copies.max(1), if self.settings.process.copies > 1 { "ies" } else { "y" })),
             ("Layers", group(st.layers), if self.opened_gcode.is_some() { "from file".into() } else { format!("sliced in {:.2} s", r.slice_ms as f64 / 1000.0) }),
         ];
+        let w = ((ui.available_width() - 8.0) / 2.0).max(60.0);
         egui::Grid::new("tiles").num_columns(2).spacing(egui::vec2(8.0, 8.0)).show(ui, |ui| {
-            let w = (ui.available_width() - 8.0) / 2.0;
             for (i, (label, value, sub)) in tiles.iter().enumerate() {
                 egui::Frame::new().fill(theme::RAISED).stroke(Stroke::new(1.0, theme::BORDER)).corner_radius(10).inner_margin(Margin::same(10)).show(ui, |ui| {
                     ui.set_width(w - 22.0);
-                    ui.label(RichText::new(*label).size(11.5).color(theme::MUTED));
-                    ui.label(sb(value.as_str()).size(17.0).color(theme::TEXT));
-                    ui.label(RichText::new(sub.as_str()).size(11.0).color(theme::MUTED));
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        ui.label(RichText::new(*label).size(11.5).color(theme::MUTED));
+                        ui.label(sb(value.as_str()).size(17.0).color(theme::TEXT));
+                        ui.label(RichText::new(sub.as_str()).size(11.0).color(theme::MUTED));
+                    });
                 });
                 if i % 2 == 1 {
                     ui.end_row();
@@ -645,7 +648,8 @@ impl App {
                 ui.label(sb(format!("Layer {}", l.index + 1)).color(theme::TEXT));
                 let len: f64 = l.paths.iter().map(|p| p.length()).sum();
                 ui.label(RichText::new(format!("{:.2} mm thick · belt at {:.1} mm", l.height, l.z)).size(12.5).color(theme::SOFT));
-                ui.label(RichText::new(format!("{} paths · {:.0} mm of extrusion", l.paths.len(), len)).size(12.5).color(theme::MUTED));
+                let what = if l.paths.is_empty() { "Nothing prints on this layer".to_string() } else { format!("{} path{} · {:.0} mm of extrusion", l.paths.len(), if l.paths.len() == 1 { "" } else { "s" }, len.max(0.0)) };
+                ui.label(RichText::new(what).size(12.5).color(theme::MUTED));
             });
         }
 
@@ -659,9 +663,10 @@ impl App {
             ui.add_space(6.0);
             theme::notice(ui, theme::WARN, theme::WARN_SOFT, w);
         }
+        let held = self.check_card(ui);
 
         ui.add_space(16.0);
-        let ok = self.job.is_none();
+        let ok = self.job.is_none() && !held;
         ui.scope(|ui| {
             let w = ui.available_width();
             let b = egui::Button::new(sb("Print on Sonic Pad").color(theme::ACCENT_INK)).fill(theme::ACCENT).stroke(Stroke::NONE).corner_radius(8).min_size(egui::vec2(w, 38.0));
@@ -679,7 +684,7 @@ impl App {
             }
         });
         ui.add_space(4.0);
-        let save = theme::wide_button(ui, ok, "Save G-code to disk").clicked();
+        let save = theme::wide_button(ui, self.job.is_none(), "Save G-code to disk").clicked();
         self.result = Some(res);
         if slice {
             self.start_slice(&ctx);
@@ -693,6 +698,58 @@ impl App {
         if save {
             self.save_gcode();
         }
+    }
+
+    /// The G-code self-check: a green line when it passed, the problems when
+    /// not. Returns true while printing is held back by errors.
+    fn check_card(&mut self, ui: &mut egui::Ui) -> bool {
+        use cr30_core::check::Severity;
+        let Some(c) = &self.check else { return false };
+        ui.add_space(10.0);
+        let (errors, warnings) = (c.errors(), c.warnings());
+        let (fg, bg) = match (errors, warnings) {
+            (0, 0) => (theme::GOOD, theme::GOOD_SOFT),
+            (0, _) => (theme::WARN, theme::WARN_SOFT),
+            _ => (theme::BAD, theme::BAD_SOFT),
+        };
+        let mut over = self.check_override;
+        egui::Frame::new().fill(bg).stroke(Stroke::new(1.0, fg.gamma_multiply(0.35))).corner_radius(10).inner_margin(Margin::same(10)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                theme::dot(ui, fg, 4.0);
+                ui.label(sb("G-code self-check").color(theme::TEXT));
+            });
+            let what = match (errors, warnings) {
+                (0, 0) => format!("Passed. Replayed {} moves: stays on the belt, belt only moves forward, heats before extruding, flow within the hotend's limit.", group(c.moves)),
+                (0, w) => format!("Passed with {w} thing{} to look at.", if w == 1 { "" } else { "s" }),
+                (e, _) => format!("Found {e} problem{} that could ruin the print or harm the printer.", if e == 1 { "" } else { "s" }),
+            };
+            ui.label(RichText::new(what).size(12.5).color(theme::SOFT));
+            let shown: Vec<_> = c.issues.iter().filter(|i| i.severity != Severity::Note).take(6).collect();
+            for i in &shown {
+                let col = if i.severity == Severity::Error { theme::BAD } else { theme::WARN };
+                let more = if i.count > 1 { format!(" ({} lines)", i.count) } else { String::new() };
+                ui.label(RichText::new(format!("Line {}: {}{more}", i.line, i.message)).size(12.0).color(col));
+            }
+            let notes = c.issues.iter().filter(|i| i.severity == Severity::Note).count();
+            let hidden = c.issues.len() - shown.len() - notes;
+            if hidden > 0 {
+                ui.label(RichText::new(format!("…and {hidden} more")).size(12.0).color(theme::MUTED));
+            }
+            if notes > 0 {
+                ui.collapsing(RichText::new(format!("{notes} note{}", if notes == 1 { "" } else { "s" })).size(12.0).color(theme::MUTED), |ui| {
+                    for i in c.issues.iter().filter(|i| i.severity == Severity::Note) {
+                        ui.label(RichText::new(format!("Line {}: {}", i.line, i.message)).size(11.5).color(theme::MUTED));
+                    }
+                });
+            }
+            if errors > 0 {
+                ui.add_space(4.0);
+                ui.checkbox(&mut over, RichText::new("I've checked these, let me print anyway").size(12.0).color(theme::SOFT));
+            }
+        });
+        self.check_override = over;
+        errors > 0 && !over
     }
 
     pub(crate) fn shortcuts_window(&mut self, ctx: &egui::Context) {

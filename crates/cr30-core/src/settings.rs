@@ -169,12 +169,63 @@ G92 E0
 ; purge line on the belt, across X, close to the belt surface
 G1 X5 Y0.3 F6000
 G1 X{purge_end_x} Y0.3 E12 F1200
-G1 Z3 F600           ; advance belt past the purge line
+G1 Y2 F3000          ; lift off the purge line
+G1 Z3 F300           ; advance belt past the purge line (belt max 5 mm/s)
 G92 Z0
 ";
 
 pub const DEFAULT_START_MARLIN: &str = "\
 ; --- CR-30 start (Marlin) ---
+M140 S{bed_temp}
+M104 S{first_layer_nozzle_temp}
+G28 X Y              ; home X and the gantry only: the belt has no end
+G92 Z0
+M190 S{bed_temp}
+M109 S{first_layer_nozzle_temp}
+G90
+M83
+G92 E0
+G1 X5 Y0.3 F6000
+G1 X{purge_end_x} Y0.3 E12 F1200
+G1 Y2 F3000
+G1 Z3 F300
+G92 Z0
+";
+
+pub const DEFAULT_END: &str = "\
+; --- end ---
+M104 S0
+M140 S0
+M107
+G90
+G1 Y{park_y} F3000   ; lift the gantry away from the part
+G91
+G1 Z20 F300          ; roll the finished part forward
+G90
+M84
+";
+
+/// Start and end G-code that earlier versions stored in saved settings:
+/// replaced with the current defaults when settings are loaded.
+const OLD_DEFAULTS: &[&str] = &[
+    r#"; --- CR-30 start (Klipper) ---
+M140 S{bed_temp}
+M104 S{first_layer_nozzle_temp}
+G28                  ; homes X and the gantry; the belt (Z) is set to 0 by
+                     ; [homing_override] set_position_z: 0 in printer.cfg (see README)
+G92 Z0
+M190 S{bed_temp}
+M109 S{first_layer_nozzle_temp}
+G90
+M83
+G92 E0
+; purge line on the belt, across X, close to the belt surface
+G1 X5 Y0.3 F6000
+G1 X{purge_end_x} Y0.3 E12 F1200
+G1 Z3 F600           ; advance belt past the purge line
+G92 Z0
+"#,
+    r#"; --- CR-30 start (Marlin) ---
 M140 S{bed_temp}
 M104 S{first_layer_nozzle_temp}
 G28
@@ -188,10 +239,8 @@ G1 X5 Y0.3 F6000
 G1 X{purge_end_x} Y0.3 E12 F1200
 G1 Z3 F600
 G92 Z0
-";
-
-pub const DEFAULT_END: &str = "\
-; --- end ---
+"#,
+    r#"; --- end ---
 M104 S0
 M140 S0
 M106 S0
@@ -200,7 +249,8 @@ G1 Y10 F3000         ; lift gantry away from the part
 G1 Z20 F1200         ; roll the finished part forward
 G90
 M84 X Y E
-";
+"#,
+];
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
@@ -481,11 +531,12 @@ pub struct ProcessSettings {
     pub ironing_speed: f64,
 
     // seams
-    /// Scarf seam: outer loops start low and thin and ramp up over
-    /// `scarf_length`, then the end overlaps the ramp, hiding the seam.
+    /// Scarf seam: outer loops start thin and ramp up to full flow over
+    /// `scarf_length`, then the end tapers off over the ramp, hiding the seam.
+    /// The nozzle stays at the layer: a height ramp would run the belt backwards.
     pub scarf_seam: bool,
     pub scarf_length: f64,
-    /// Height the ramp starts at, as a fraction of the layer (0 = from the layer below).
+    /// Flow the ramp starts at, as a fraction of full (the key keeps its old name).
     pub scarf_start_height: f64,
     pub scarf_steps: u32,
 
@@ -717,7 +768,23 @@ impl Settings {
         toml::to_string_pretty(self).unwrap_or_default()
     }
     pub fn from_toml(s: &str) -> Result<Self, toml::de::Error> {
-        toml::from_str(s)
+        let mut st: Settings = toml::from_str(s)?;
+        st.migrate();
+        Ok(st)
+    }
+
+    /// Bring settings saved by older versions up to date.
+    pub fn migrate(&mut self) {
+        let pr = &mut self.printer;
+        if OLD_DEFAULTS.contains(&pr.start_gcode.as_str()) {
+            pr.start_gcode = match pr.firmware {
+                Firmware::Klipper => DEFAULT_START_KLIPPER.into(),
+                Firmware::Marlin => DEFAULT_START_MARLIN.into(),
+            };
+        }
+        if OLD_DEFAULTS.contains(&pr.end_gcode.as_str()) {
+            pr.end_gcode = DEFAULT_END.into();
+        }
     }
 
     /// Belt (Z) advance between layers so that the perpendicular layer

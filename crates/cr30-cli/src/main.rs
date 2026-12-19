@@ -39,6 +39,8 @@ OPTIONS:
                            flow | pa | temp | retraction | belt
   --no-repair              Don't repair the meshes on load
   --inspect <file.gcode>   Read a G-code file and print its stats
+  --check <file.gcode>     Replay a G-code file and report problems (bounds,
+                           belt direction, extrusion, heating, commands)
   --marlin                 Stock Marlin G-code instead of Klipper
   --dump-config            Print the default settings TOML and exit
   -h, --help               This help
@@ -148,6 +150,13 @@ fn run() -> Result<(), String> {
                 );
             }
             "--no-repair" => repair = false,
+            "--check" => {
+                let p = next(&mut i)?;
+                let t = std::fs::read_to_string(&p).map_err(|e| format!("{p}: {e}"))?;
+                let r = cr30_core::check::check_gcode(&t, &settings);
+                eprint!("{r}");
+                return if r.passed() { Ok(()) } else { Err("the self-check found problems".into()) };
+            }
             "--inspect" => {
                 let p = next(&mut i)?;
                 let t = std::fs::read_to_string(&p).map_err(|e| format!("{p}: {e}"))?;
@@ -192,6 +201,7 @@ fn run() -> Result<(), String> {
         let out = output.unwrap_or_else(|| PathBuf::from(format!("calibration-{name}.gcode")));
         std::fs::write(&out, &res.gcode).map_err(|e| format!("{}: {e}", out.display()))?;
         eprintln!("print time ~{}, wrote {}", fmt_time(res.stats.time_s), out.display());
+        eprint!("{}", cr30_core::check::check_gcode(&res.gcode, &settings));
         return Ok(());
     }
     if inputs.is_empty() {
@@ -287,6 +297,7 @@ fn run() -> Result<(), String> {
         st.belt_length_mm
     );
     eprintln!("wrote {}", out.display());
+    eprint!("{}", cr30_core::check::check_gcode(&res.gcode, &settings));
     Ok(())
 }
 

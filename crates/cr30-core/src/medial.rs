@@ -10,7 +10,7 @@
 
 use crate::geom::{dist, EdgeGrid, Point, Shapes};
 use spade::{DelaunayTriangulation, HasPosition, Point2, Triangulation};
-use std::collections::HashMap;
+use crate::geom::HashMap;
 
 #[derive(Clone, Copy)]
 struct Sample {
@@ -71,7 +71,7 @@ pub fn medial_axis(region: &Shapes, sample: f64) -> Vec<MedialLine> {
     let grid = EdgeGrid::new(region, (sample * 8.0).max(0.5));
 
     // Circumcentres of interior faces.
-    let mut centre: HashMap<usize, (Point, f64)> = HashMap::new();
+    let mut centre: HashMap<usize, (Point, f64)> = HashMap::default();
     for f in tri.inner_faces() {
         let c = f.circumcenter();
         let c = [c.x, c.y];
@@ -85,7 +85,7 @@ pub fn medial_axis(region: &Shapes, sample: f64) -> Vec<MedialLine> {
 
     // Keep Voronoi edges between interior faces whose generating samples are
     // far apart along the boundary (true medial axis, not a corner spur).
-    let mut adj: HashMap<usize, Vec<usize>> = HashMap::new();
+    let mut adj: HashMap<usize, Vec<usize>> = HashMap::default();
     for e in tri.undirected_edges() {
         let h0 = e.as_directed();
         let h1 = h0.rev();
@@ -112,7 +112,7 @@ pub fn medial_axis(region: &Shapes, sample: f64) -> Vec<MedialLine> {
     }
 
     // Chain the graph into polylines: start from ends/junctions, then loops.
-    let mut used: HashMap<(usize, usize), bool> = HashMap::new();
+    let mut used: HashMap<(usize, usize), bool> = HashMap::default();
     let key = |a: usize, b: usize| if a < b { (a, b) } else { (b, a) };
     let mut lines = Vec::new();
     let mut starts: Vec<usize> = adj.iter().filter(|(_, v)| v.len() != 2).map(|(k, _)| *k).collect();

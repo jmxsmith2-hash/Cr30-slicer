@@ -35,19 +35,21 @@ G92 E0
 ; purge line on the belt, across X, close to the belt surface
 G1 X5 Y0.3 F6000
 G1 X{purge_end_x} Y0.3 E12 F1200
-G1 Z3 F600           ; advance belt past the purge line
+G1 Y2 F3000          ; lift off the purge line
+G1 Z3 F300           ; advance belt past the purge line (belt max 5 mm/s)
 G92 Z0
 """
 end_gcode = """
 ; --- end ---
 M104 S0
 M140 S0
-M106 S0
-G91
-G1 Y10 F3000         ; lift gantry away from the part
-G1 Z20 F1200         ; roll the finished part forward
+M107
 G90
-M84 X Y E
+G1 Y{park_y} F3000   ; lift the gantry away from the part
+G91
+G1 Z20 F300          ; roll the finished part forward
+G90
+M84
 """
 moonraker_host = ""
 

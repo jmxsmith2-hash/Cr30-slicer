@@ -177,6 +177,33 @@ pub fn arrange_copies(mesh: &Mesh, copies: u32, gap: f64) -> Mesh {
     out
 }
 
+/// Why a model can't be printed at all, if it can't: wider than the belt or
+/// taller than the gantry reaches. Slicing refuses these instead of writing
+/// G-code that would run off the belt or into the gantry.
+pub fn fit_error(mesh: &Mesh, s: &Settings) -> Option<String> {
+    let b = mesh.bounds();
+    let t = BeltTransform::new(s.printer.gantry_angle);
+    let max_h = s.printer.gantry_travel * t.sin;
+    if b.min[0] < -0.01 || b.max[0] > s.printer.bed_width + 0.01 {
+        return Some(if b.max[0] - b.min[0] > s.printer.bed_width {
+            format!(
+                "is {:.1} mm wide, but the belt is {:.0} mm. Scale it down or rotate it.",
+                b.max[0] - b.min[0],
+                s.printer.bed_width
+            )
+        } else {
+            format!("hangs off the side of the belt (X {:.1}..{:.1}). Move it or press Arrange.", b.min[0], b.max[0])
+        });
+    }
+    if b.max[2] > max_h + 0.01 {
+        return Some(format!(
+            "is {:.1} mm tall, but the gantry reaches {:.1} mm above the belt. Scale it down or lay it flat.",
+            b.max[2], max_h
+        ));
+    }
+    None
+}
+
 pub fn check_fits(mesh: &Mesh, s: &Settings) -> Vec<String> {
     let mut w = Vec::new();
     let b = mesh.bounds();
@@ -204,6 +231,34 @@ pub fn check_fits(mesh: &Mesh, s: &Settings) -> Vec<String> {
     w
 }
 
+/// Copies are named "part #1", "part #2"…: say a warning once for all of
+/// them instead of once per copy.
+fn fold_copies(warnings: Vec<String>) -> Vec<String> {
+    fn strip(w: &str) -> String {
+        let mut out = String::with_capacity(w.len());
+        let mut rest = w;
+        while let Some(i) = rest.find(" #") {
+            let digits = rest[i + 2..].bytes().take_while(u8::is_ascii_digit).count();
+            out.push_str(&rest[..i]);
+            if digits == 0 {
+                out.push_str(" #");
+            }
+            rest = &rest[i + 2 + digits..];
+        }
+        out.push_str(rest);
+        out
+    }
+    let mut out: Vec<(String, usize)> = Vec::new();
+    for w in warnings {
+        let key = strip(&w);
+        match out.iter_mut().find(|(k, _)| *k == key) {
+            Some(e) => e.1 += 1,
+            None => out.push((key, 1)),
+        }
+    }
+    out.into_iter().map(|(w, n)| if n > 1 { format!("{w} (all {n} copies)") } else { w }).collect()
+}
+
 /// Slice a single mesh (with the profile's copies along the belt).
 pub fn slice(mesh: &Mesh, s: &Settings, progress: Progress) -> Result<SliceResult, String> {
     slice_plate(&Plate::single(mesh.clone()), s, progress)
@@ -215,6 +270,12 @@ pub fn slice_plate(plate: &Plate, s: &Settings, progress: Progress) -> Result<Sl
     let objects: Vec<&PlateObject> = plate.objects.iter().filter(|o| !o.mesh.triangles.is_empty()).collect();
     if objects.is_empty() {
         return Err("No model loaded".into());
+    }
+    for o in &objects {
+        if let Some(e) = fit_error(&o.mesh, s) {
+            let name = if o.name.is_empty() { "The model" } else { o.name.as_str() };
+            return Err(format!("{name} {e}"));
+        }
     }
     let t = BeltTransform::new(s.printer.gantry_angle);
     let mut warnings = Vec::new();
@@ -252,7 +313,10 @@ pub fn slice_plate(plate: &Plate, s: &Settings, progress: Progress) -> Result<Sl
     // Belt grip: footprints, brim area, and parts that barely touch the belt.
     let footprints: Vec<Shapes> = objects.iter().map(|o| crate::brim::footprint(&o.mesh)).collect();
     let brim_region = if s.process.brim_type != BrimType::None {
-        crate::brim::region(&footprints, &s.process)
+        // Keep the brim on the belt: a model near the edge gets a narrower brim there.
+        let m = s.process.first_layer_width.max(0.2);
+        let belt: Shapes = vec![vec![vec![[m, -1e5], [s.printer.bed_width - m, -1e5], [s.printer.bed_width - m, 1e5], [m, 1e5]]]];
+        crate::geom::intersection(&crate::brim::region(&footprints, &s.process), &belt)
     } else {
         for (o, f) in objects.iter().zip(&footprints) {
             if let Some(w) = crate::brim::contact_warning(&o.name, &o.mesh, f) {
@@ -437,7 +501,7 @@ pub fn slice_plate(plate: &Plate, s: &Settings, progress: Progress) -> Result<Sl
     let ctx = LayerCtx { s, t, objects: &obj_layers, supports: &supports, seam_x, brims: &brims };
     let done = AtomicUsize::new(0);
     let n = all.len();
-    let layers: Vec<LayerPaths> = (0..n)
+    let mut layers: Vec<LayerPaths> = (0..n)
         .into_par_iter()
         .map(|i| {
             let l = build_layer(&ctx, i);
@@ -450,18 +514,20 @@ pub fn slice_plate(plate: &Plate, s: &Settings, progress: Progress) -> Result<Sl
         .collect();
 
     tm("toolpaths");
+    // Slivers at the far end can be too thin to print: drop trailing empty layers.
+    while layers.len() > 1 && layers.last().is_some_and(|l| l.paths.is_empty()) {
+        layers.pop();
+        all.truncate(layers.len());
+    }
     progress(0.92, "Writing G-code");
     let out = gcode::write_gcode(s, &layers, &all, &plate.changes, z_origin);
     tm("gcode");
-    if s.process.support_enabled && supports.iter().all(|l| l.body.is_empty() && l.interface.is_empty()) {
-        warnings.push("Supports are on, but no overhang needed them.".into());
-    }
     progress(1.0, "Done");
     Ok(SliceResult {
         layers,
         gcode: out.gcode,
         stats: out.stats,
-        warnings,
+        warnings: fold_copies(warnings),
         slice_ms: t0.elapsed().as_millis(),
         z_origin,
         gantry_angle: s.printer.gantry_angle,
@@ -667,21 +733,37 @@ mod tests {
     }
 
     #[test]
-    fn scarf_seams_ramp_the_nozzle() {
+    fn scarf_seams_taper_without_moving_the_belt() {
         let mut m = Mesh::cylinder(10.0, 10.0, 64);
         m.place_on_belt(200.0);
         let mut s = Settings::default();
         s.process.scarf_seam = true;
         let r = slice(&m, &s, &|_, _| {}).unwrap();
-        // Extruding moves that also move the belt (Z) only happen on scarfs.
-        let ramps = r.gcode.lines().filter(|l| l.starts_with("G1 X") && l.contains(" Z") && l.contains(" E")).count();
-        assert!(ramps > r.layers.len() * 3, "only {ramps} ramp moves");
+        // One scarf loop per layer (bar the first ones).
+        let scarfs = r.gcode.lines().filter(|l| *l == ";SCARF").count();
+        assert!(scarfs > r.layers.len() / 2, "only {scarfs} scarf loops");
+        // The belt never moves while extruding: lowering the nozzle for the
+        // ramp would mean running the belt backwards.
+        assert!(!r.gcode.lines().any(|l| l.starts_with("G1 X") && l.contains(" Z") && l.contains(" E")));
+        let rep = crate::check::check_gcode(&r.gcode, &s);
+        assert!(rep.passed(), "{rep}");
         s.process.scarf_seam = false;
         let plain = slice(&m, &s, &|_, _| {}).unwrap();
-        assert!(!plain.gcode.lines().any(|l| l.starts_with("G1 X") && l.contains(" Z") && l.contains(" E")));
         // the same plastic either way (within 1%)
         let f = (r.stats.filament_mm / plain.stats.filament_mm - 1.0).abs();
         assert!(f < 0.01, "filament differs by {:.2}%", f * 100.0);
+    }
+
+    #[test]
+    fn models_off_the_belt_are_refused() {
+        let s = Settings::default();
+        let mut wide = Mesh::cube([230.0, 10.0, 10.0]);
+        wide.place_on_belt(200.0);
+        let e = slice(&wide, &s, &|_, _| {}).err().unwrap();
+        assert!(e.contains("wide"), "{e}");
+        let mut tall = Mesh::cube([10.0, 10.0, 250.0]);
+        tall.place_on_belt(200.0);
+        assert!(slice(&tall, &s, &|_, _| {}).err().unwrap().contains("tall"));
     }
 
     #[test]

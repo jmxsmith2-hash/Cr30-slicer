@@ -7,6 +7,7 @@ use crate::theme::{self, Toast, Tone};
 use crate::upload;
 use crate::viewer::{self, Camera, SharedGpu};
 use cr30_core::belt::BeltTransform;
+use cr30_core::check::CheckReport;
 use cr30_core::calibration::{self, CalibrationKind};
 use cr30_core::paths::Role;
 use cr30_core::pipeline::{
@@ -86,7 +87,7 @@ impl PaintTool {
 }
 
 pub(crate) struct SliceJob {
-    pub rx: Receiver<Result<(SliceResult, Vec<f32>), String>>,
+    pub rx: Receiver<Result<(SliceResult, Vec<f32>, CheckReport), String>>,
     pub progress: Arc<Mutex<(f32, String)>>,
     pub ribbons: bool,
 }
@@ -187,6 +188,10 @@ pub struct App {
     pub(crate) view: View,
     pub(crate) job: Option<SliceJob>,
     pub(crate) result: Option<SliceResult>,
+    /// Self-check of the sliced G-code (none for opened files).
+    pub(crate) check: Option<CheckReport>,
+    /// The user chose to print even though the self-check found problems.
+    pub(crate) check_override: bool,
     pub(crate) result_stale: bool,
     pub(crate) layer_lo: usize,
     pub(crate) layer_hi: usize,
@@ -264,6 +269,8 @@ impl App {
             view: View::Prepare,
             job: None,
             result: None,
+            check: None,
+            check_override: false,
             result_stale: false,
             layer_lo: 0,
             layer_hi: 0,
@@ -544,6 +551,7 @@ impl App {
                 self.toast(format!("Opened {name}: {} layers", r.layers.len()), Tone::Good);
                 self.remember(&p);
                 self.opened_gcode = Some(name);
+                self.check = None;
                 self.layer_lo = 0;
                 self.layer_hi = r.layers.len().saturating_sub(1);
                 let ribbons = self.ribbons();
@@ -747,8 +755,10 @@ impl App {
                 ctx2.request_repaint();
             };
             let r = cr30_core::slice_plate(&plate, &settings, &cb).map(|res| {
+                cb(0.97, "Checking the G-code");
+                let report = cr30_core::check::check_gcode(&res.gcode, &settings);
                 let v = crate::scene::path_vertices(&res, &visible, ribbons, mode);
-                (res, v)
+                (res, v, report)
             });
             let _ = tx.send(r.map_err(|e| e.to_string()));
             ctx2.request_repaint();
@@ -762,16 +772,20 @@ impl App {
             let ribbons = job.ribbons;
             self.job = None;
             match r {
-                Ok((res, verts)) => {
+                Ok((res, verts, report)) => {
                     self.layer_lo = 0;
                     self.layer_hi = res.layers.len().saturating_sub(1);
                     self.playing = false;
                     self.gpu.lock().unwrap().pending_paths = Some((verts, ribbons));
                     self.status = format!("Sliced in {:.2} s", res.slice_ms as f64 / 1000.0);
-                    if !res.warnings.is_empty() {
+                    if !report.passed() {
+                        self.toast(format!("{}: see the summary before printing", report.headline()), Tone::Bad);
+                    } else if !res.warnings.is_empty() {
                         let n = res.warnings.len();
                         self.toast(format!("Sliced with {n} warning{}: see the summary", if n == 1 { "" } else { "s" }), Tone::Warn);
                     }
+                    self.check = Some(report);
+                    self.check_override = false;
                     self.result = Some(res);
                     self.opened_gcode = None;
                     self.result_stale = false;
@@ -1167,7 +1181,20 @@ impl App {
         self.settings.printer.moonraker_host.trim().to_string()
     }
 
+    /// Printing is held back while the self-check reports problems, until
+    /// the user says to print anyway.
+    fn check_blocks_print(&mut self) -> bool {
+        if self.check.as_ref().is_some_and(|c| !c.passed()) && !self.check_override {
+            self.error("The self-check found problems with this G-code. See the summary.");
+            return true;
+        }
+        false
+    }
+
     pub(crate) fn send_to_printer(&mut self, ctx: &egui::Context, start: bool) {
+        if self.check_blocks_print() {
+            return;
+        }
         let Some(r) = &self.result else { return };
         let host = self.host();
         if host.is_empty() {
@@ -1195,6 +1222,9 @@ impl App {
     }
 
     pub(crate) fn queue_on_printer(&mut self, ctx: &egui::Context) {
+        if self.check_blocks_print() {
+            return;
+        }
         let Some(r) = &self.result else { return };
         let host = self.host();
         if host.is_empty() {
@@ -1402,17 +1432,17 @@ impl eframe::App for App {
         let canvas = egui::Frame::new().fill(theme::BG);
         match self.view {
             View::Prepare if !self.objects.is_empty() => {
-                egui::Panel::left("plate").resizable(true).default_size(290.0).min_size(250.0).frame(side(14)).show(ui, |ui| {
+                egui::Panel::left("plate").resizable(true).default_size(290.0).size_range(250.0..=440.0).frame(side(14)).show(ui, |ui| {
                     egui::ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| self.plate_panel(ui));
                 });
-                egui::Panel::right("settings").resizable(true).default_size(350.0).min_size(310.0).frame(side(14)).show(ui, |ui| self.settings_panel(ui));
+                egui::Panel::right("settings").resizable(true).default_size(350.0).size_range(310.0..=520.0).frame(side(14)).show(ui, |ui| self.settings_panel(ui));
                 egui::CentralPanel::default().frame(canvas).show(ui, |ui| self.viewport(ui));
             }
             View::Prepare => {
                 egui::CentralPanel::default().frame(canvas).show(ui, |ui| self.start_screen(ui));
             }
             View::Preview => {
-                egui::Panel::right("summary").resizable(true).default_size(320.0).min_size(290.0).frame(side(18)).show(ui, |ui| {
+                egui::Panel::right("summary").resizable(true).default_size(320.0).size_range(290.0..=460.0).frame(side(18)).show(ui, |ui| {
                     egui::ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| self.summary_panel(ui));
                 });
                 egui::CentralPanel::default().frame(canvas).show(ui, |ui| self.viewport(ui));

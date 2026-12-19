@@ -563,3 +563,8 @@ mod tests {
         assert!((dist(r[0][0], r[0][1]) - 10.0).abs() < 1e-9);
     }
 }
+
+/// A hash map with a fixed seed, so iteration order (and so the G-code) is
+/// the same on every run.
+pub type HashMap<K, V> =
+    std::collections::HashMap<K, V, std::hash::BuildHasherDefault<std::collections::hash_map::DefaultHasher>>;

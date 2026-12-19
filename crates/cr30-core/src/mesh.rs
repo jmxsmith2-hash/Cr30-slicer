@@ -3,7 +3,7 @@
 //! World coordinates: X across the belt, Y along the belt (direction parts
 //! travel away from the nozzle), Z up from the belt surface.
 
-use std::collections::HashMap;
+use crate::geom::HashMap;
 use std::io::{Cursor, Read};
 use std::path::Path;
 
@@ -38,7 +38,7 @@ impl Aabb {
 impl Mesh {
     /// Build an indexed mesh from a triangle soup, merging coincident vertices.
     pub fn from_soup(tris: &[[[f64; 3]; 3]]) -> Mesh {
-        let mut map: HashMap<[i64; 3], u32> = HashMap::with_capacity(tris.len() * 2);
+        let mut map: HashMap<[i64; 3], u32> = HashMap::with_capacity_and_hasher(tris.len() * 2, Default::default());
         let mut vertices = Vec::with_capacity(tris.len() / 2 + 3);
         let mut triangles = Vec::with_capacity(tris.len());
         let q = |v: f64| (v * 1e5).round() as i64; // 10 nm weld tolerance
@@ -122,7 +122,7 @@ impl Mesh {
     pub fn objects_from_3mf_bytes(data: &[u8]) -> Result<Vec<(String, Mesh)>, MeshError> {
         let mut zip = zip::ZipArchive::new(Cursor::new(data))
             .map_err(|e| MeshError::Invalid(format!("3MF zip: {e}")))?;
-        let mut models: HashMap<String, String> = HashMap::new();
+        let mut models: HashMap<String, String> = HashMap::default();
         for i in 0..zip.len() {
             let mut f = zip.by_index(i).map_err(|e| MeshError::Invalid(e.to_string()))?;
             let name = f.name().map(|n| n.to_string()).unwrap_or_default();
@@ -138,7 +138,7 @@ impl Mesh {
             .cloned()
             .or_else(|| models.keys().next().cloned())
             .ok_or_else(|| MeshError::Invalid("3MF has no model".into()))?;
-        let mut parsed: HashMap<String, ThreeMfModel> = HashMap::new();
+        let mut parsed: HashMap<String, ThreeMfModel> = HashMap::default();
         for (k, v) in &models {
             parsed.insert(k.clone(), parse_3mf_model(v)?);
         }
@@ -288,7 +288,7 @@ impl Mesh {
 
     /// Count edges not shared by exactly two triangles (0 for a watertight mesh).
     pub fn open_edges(&self) -> usize {
-        let mut m: HashMap<(u32, u32), i32> = HashMap::new();
+        let mut m: HashMap<(u32, u32), i32> = HashMap::default();
         for t in &self.triangles {
             for k in 0..3 {
                 let a = t[k];
@@ -327,7 +327,7 @@ impl Mesh {
             (p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2) + (p[2] - q[2]).powi(2)
         };
         for _ in 0..24 {
-            let mut mids: HashMap<(u32, u32), u32> = HashMap::new();
+            let mut mids: HashMap<(u32, u32), u32> = HashMap::default();
             for t in &tris {
                 for k in 0..3 {
                     let (a, b) = (t[k], t[(k + 1) % 3]);
@@ -509,7 +509,7 @@ fn parse_3mf_model(xml: &str) -> Result<ThreeMfModel, MeshError> {
         };
         let _ = is_end_tag;
         let Some(e) = e else { continue };
-        let mut attrs: HashMap<String, String> = HashMap::new();
+        let mut attrs: HashMap<String, String> = HashMap::default();
         for a in e.attributes().flatten() {
             let key = a.key.local_name().as_ref().to_string();
             let val = a.value.as_ref().to_string();

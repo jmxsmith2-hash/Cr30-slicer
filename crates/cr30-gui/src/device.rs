@@ -89,9 +89,10 @@ impl App {
                         let s = (w / size.x.max(1.0)).min(h / size.y.max(1.0));
                         let r = egui::Rect::from_center_size(rect.center(), size * s);
                         ui.painter().image(t.id(), r, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
-                        let tag = egui::Rect::from_min_size(rect.min + egui::vec2(10.0, 10.0), egui::vec2(150.0, 22.0));
-                        ui.painter().rect_filled(tag, 6.0, Color32::from_black_alpha(160));
-                        ui.painter().text(tag.left_center() + egui::vec2(8.0, 0.0), egui::Align2::LEFT_CENTER, "Snapshot every few s", egui::FontId::proportional(11.0), theme::SOFT);
+                        let galley = ui.painter().layout_no_wrap("Refreshes every few seconds".into(), egui::FontId::proportional(11.0), theme::SOFT);
+                        let tag = egui::Rect::from_min_size(rect.min + egui::vec2(10.0, 10.0), galley.size() + egui::vec2(16.0, 10.0));
+                        ui.painter().rect_filled(tag, 6.0, Color32::from_black_alpha(170));
+                        ui.painter().galley(tag.min + egui::vec2(8.0, 5.0), galley, theme::SOFT);
                     } else {
                         let msg = webcam_error.clone().map(|e| format!("Webcam: {e}")).unwrap_or_else(|| "Waiting for the webcam…".into());
                         ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, msg, egui::FontId::proportional(13.0), theme::MUTED);
@@ -110,7 +111,7 @@ impl App {
                 ui.set_width(ui.available_width());
                 // Temperatures.
                 theme::card(ui, |ui| {
-                    theme::caps(ui, "Temperatures");
+                    theme::caps(ui, "Temperatures · last 10 min");
                     ui.add_space(4.0);
                     if let Some(s) = &st {
                         ui.columns(2, |c| {
@@ -314,5 +315,4 @@ fn temp_graph(ui: &mut egui::Ui, temps: &[(f64, f64)]) {
     let bed: Vec<egui::Pos2> = temps.iter().enumerate().map(|(i, t)| to(i, t.1)).collect();
     p.add(egui::Shape::line(bed, Stroke::new(1.5, theme::INFO)));
     p.add(egui::Shape::line(hot, Stroke::new(1.5, theme::ACCENT)));
-    p.text(rect.right_top() + egui::vec2(-8.0, 6.0), egui::Align2::RIGHT_TOP, "last 10 min", egui::FontId::proportional(10.5), theme::MUTED);
 }

@@ -342,10 +342,11 @@ impl<'a> Writer<'a> {
             if !scarf {
                 return (1.0, lz.top);
             }
+            // On a belt, lowering the nozzle for the ramp would mean running
+            // the belt backwards, so the ramp is done with flow alone.
+            let _ = end;
             if mid < scarf_len {
-                let f = sh + (1.0 - sh) * mid / scarf_len;
-                let fe = sh + (1.0 - sh) * (end / scarf_len).min(1.0);
-                (f, lz.top - lz.step * (1.0 - fe))
+                (sh + (1.0 - sh) * mid / scarf_len, lz.top)
             } else if mid > perimeter {
                 ((1.0 - sh) * (1.0 - ((mid - perimeter) / scarf_len).min(1.0)), lz.top)
             } else {
@@ -390,14 +391,9 @@ impl<'a> Writer<'a> {
         }
         let seq: Vec<Point> = seq.into_iter().map(|q| q.0).collect();
         let mut cur_z = lz.top;
-        if scarf {
-            if let Some(first) = segs.first() {
-                // Drop to where the ramp starts before extruding.
-                let z0 = lz.top - lz.step * (1.0 - sh);
-                let _ = first;
-                self.line(&format!("G1 Z{:.4} F1200", z0 * lz.zsign));
-                cur_z = z0;
-            }
+        if scarf && !segs.is_empty() {
+            // Tells the self-check that the thin ramp lines are on purpose.
+            self.line(";SCARF");
         }
         let arcs = s.printer.arc_fitting && path.role != Role::Ironing && segs.len() >= 3;
         let mut cur_f = -1.0;
@@ -606,6 +602,10 @@ fn estimate_layer_time(s: &Settings, layer: &LayerPaths) -> f64 {
     t
 }
 
+/// Belt (Z) feed rate: the CR-30's belt is limited to 5 mm/s
+/// (Klipper's reference config: max_z_velocity: 5).
+pub const BELT_FEED: f64 = 300.0;
+
 fn template(src: &str, s: &Settings) -> String {
     src.replace("{bed_temp}", &format!("{:.0}", s.material.bed_temp))
         .replace("{nozzle_temp}", &format!("{:.0}", s.material.nozzle_temp))
@@ -724,8 +724,8 @@ pub fn write_gcode(
         if li == s.process.initial_layers as usize {
             w.line(&format!("M104 S{:.0}", target_temp));
         }
-        w.line(&format!("G1 Z{:.4} F1200", z));
-        w.time += (top - w.z).abs() / 20.0;
+        w.line(&format!("G1 Z{:.4} F{BELT_FEED:.0}", z));
+        w.time += (top - w.z).abs() / (BELT_FEED / 60.0) + 0.05;
         w.z = top;
 
         // Minimum layer time: slow everything down a little for tiny layers.
@@ -787,7 +787,10 @@ pub fn write_gcode(
         w.retract();
     }
     w.line(";TYPE:Custom");
-    w.out.push_str(&template(&pr.end_gcode, s));
+    // Park the gantry above the highest point printed, inside its travel.
+    let max_y = layers.iter().flat_map(|l| l.paths.iter()).flat_map(|p| p.points.iter()).map(|q| q[1]).fold(0.0, f64::max);
+    let park_y = (max_y + 10.0).min(pr.gantry_travel - 1.0).max(0.0);
+    w.out.push_str(&template(&pr.end_gcode, s).replace("{park_y}", &format!("{park_y:.1}")));
 
     let filament_mm = w.e_total;
     let vol = filament_mm * w.filament_area;

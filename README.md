@@ -45,8 +45,8 @@ works in belt space from the start:
   is worked out against the tilted layer, not the world.
 - **Quality features.** Walls ordered Inner/Outer/Inner, gap fill and thin walls,
   aligned seams that prefer hidden concave corners, a seam gap and wipe, **scarf seams**
-  (the outer wall starts low and thin and ramps up, and its end tapers over the start, so
-  the seam nearly disappears), overhang slowdown, small-perimeter slowdown, a slower
+  (the outer wall starts thin and ramps up to full flow, and its end tapers off over the
+  start, so the seam nearly disappears), overhang slowdown, small-perimeter slowdown, a slower
   belt-contact band with extra flow for grip, continuous zig-zag top surfaces, optional
   ironing, and optional **fuzzy skin** (a textured outer wall).
 - **Infill.** Gyroid, grid, rectilinear, honeycomb, **cubic**, **adaptive cubic**
@@ -73,23 +73,37 @@ works in belt space from the start:
   smaller files. Print times are estimated with Klipper's own cornering model.
 - **Materials.** PLA, Silk PLA, PETG, TPU 95A, ABS and ASA presets, each with its own
   temperatures, flow limit, fan, pressure advance and retraction.
+- **G-code self-check.** After every slice the G-code is replayed move by move and
+  checked against the CR-30: it stays inside the travel limits and on the belt, the belt
+  only ever moves forward, the hotend is hot before it extrudes, every line lays down a
+  sensible amount of plastic for its feature, flow stays within what the hotend can melt,
+  the commands are ones your firmware (Klipper or Marlin) knows, and the start and end
+  code home, heat, purge and shut down in the right order. Problems show in the print
+  summary, and sending to the printer is held back until you've looked at them.
+  `cr30-slice --check file.gcode` runs the same check on any file.
+- **Predictable.** The same model and settings always give byte-identical G-code.
 - **Fast.** Multi-threaded. A 160,000-triangle torus slices in about 1.1 s, and a
   90,000-triangle sphere in about 0.5 s (measured on a 4-core cloud machine).
 - **Printer monitoring.** Watch the print on the Sonic Pad from the app: state, progress,
   time left, temperatures and the webcam, with pause, resume and cancel.
 - **Open G-code files.** Load any `.gcode` (this slicer's, or PrusaSlicer, OrcaSlicer,
   Bambu Studio or Cura files) into the preview to inspect it, or send it to the Sonic Pad.
-- **Desktop app.** 3D belt view with an object list, painting, and a **solid
-  toolpath preview** that draws every line as a shaded bead at its real width and layer
-  height. Also: layer sliders, a legend, settings panels, presets
-  (0.12 detail / 0.20 standard / 0.28 speed), TOML profile import and export,
-  **Save G-code**, and **Send to Sonic Pad** (uploads over Wi-Fi and can start the print).
+- **Desktop app.** Four screens: **Prepare** (the plate, objects, painting and
+  settings), **Preview** (a **solid toolpath preview** that draws every line as a shaded
+  bead at its real width and height, colour by feature, width or layer, layer sliders and
+  playback, and a print summary with time, finish time, filament, cost and time by
+  feature), **Device** (the Sonic Pad's webcam, progress, temperatures, speed, queue and
+  recent prints) and **Calibrate** (the five tests as guided steps). Undo and redo,
+  keyboard shortcuts, recent files, a simple/advanced settings view with search, and
+  **Save G-code** or **Print on Sonic Pad** (uploads over Wi-Fi, starts or queues it).
 
 ## Getting it on Windows
 
-- **Download:** every push builds `cr30-slicer.exe` in GitHub Actions. Open the
-  repository's **Actions** tab, then the latest **build** run, then download the
-  `cr30-slicer-windows` artifact.
+- **Download:** `cr30-slicer-windows.zip` holds `cr30-slicer.exe` (the app),
+  `cr30-slice.exe` (command line), the profiles and this README. Unzip it anywhere and
+  run `cr30-slicer.exe`; nothing needs installing. Pushes also build it in GitHub
+  Actions (the repository's **Actions** tab, latest **build** run, `cr30-slicer-windows`
+  artifact).
 - **Or build it yourself:** install Rust from <https://rustup.rs>, then run:
 
   ```
@@ -97,11 +111,37 @@ works in belt space from the start:
   target\release\cr30-slicer.exe
   ```
 
-## Before your first print: Klipper / Sonic Pad setup
+## Before your first print
+
+### 1. Read your printer's settings
+
+Before printing anything, check what your printer's firmware is set to, so the slicer's
+limits match it.
+
+**Sonic Pad (Klipper).** Open the Sonic Pad's web page (its IP address in a browser, or
+Fluidd/Mainsail on port 80) and open `printer.cfg`. Note:
+
+- `[stepper_x]` and `[stepper_y]` `position_max`: the slicer assumes X 0..220 and Y
+  0..240 (Klipper's reference CR-30 config). The belt is 200 mm wide; the slicer keeps
+  prints inside 0..200.
+- `[printer]` `max_velocity`, `max_accel`, `max_z_velocity` (the belt). The reference
+  config has 300, 3000 and 5. If yours are lower, lower **Printer > Max speed** and the
+  accelerations to match.
+- `[extruder]` `max_temp` (250 in the reference config) and `rotation_distance`.
+- Whether there is a `[homing_override]` section (see step 2) and `[gcode_arcs]` (only
+  needed for arc fitting).
+
+**Stock Marlin (USB).** Connect with a terminal such as Pronterface or the Arduino serial
+monitor at 115200 baud and send `M503`. Note `M203` (max feed rates), `M201` (max
+accelerations), `M92` (steps/mm, including the belt's Z) and whether `M900` appears
+(linear advance; stock Creality firmware usually doesn't have it, so leave pressure
+advance at 0 on Marlin).
+
+### 2. Klipper: make sure the belt counts as homed
 
 The CR-30's belt is the Z axis and has no real home position. Klipper refuses to move an
-axis it thinks is un-homed, so add this to `printer.cfg` on the Sonic Pad (adjust it if
-your config already has a `[homing_override]`):
+axis it thinks is un-homed. Klipper's reference CR-30 config already handles this; if
+yours has no `[homing_override]`, add one:
 
 ```ini
 [homing_override]
@@ -111,64 +151,83 @@ gcode:
   G28 Y
 ```
 
-The default start G-code then runs `G28`, heats up, draws a purge line across the belt,
-and advances the belt 3 mm.
+The default start G-code heats the belt and nozzle together, runs `G28` and `G92 Z0`,
+waits for the belt and then the nozzle to reach temperature,
+draws a purge line across the belt, lifts off it and advances the belt 3 mm. On Marlin it
+runs `G28 X Y` instead, so it never tries to home the belt. The end G-code turns the
+heaters and fan off, lifts the gantry clear of the part, rolls the belt 20 mm forward and
+turns the motors off. Belt moves run at 5 mm/s, the stock limit.
 
-**First print checklist**
+### 3. A safe first test
 
-1. Slice a 20 mm calibration cube and look at it in **Preview**.
-2. Check the belt direction. Parts must move *away* from the nozzle. If your belt runs
-   the other way, tick **Printer > Reverse belt direction**.
-3. Check the belt scale. If a 20 mm cube comes out a different length along the belt,
-   set **Printer > Belt scale** to `20 / measured length`. (This only matters if your
-   firmware's belt steps/mm are off.)
-4. Calibrate pressure advance and input shaping on the Sonic Pad, then raise the
-   acceleration values. The defaults are deliberately conservative (3000 mm/s² max).
-5. Tune **Material > Max volumetric flow**. The default of 11 mm³/s suits the stock
-   CR-30 hotend with a hardened or steel nozzle. If you see under-extrusion at speed,
-   lower it.
+1. With the printer idle, **Device** should show it online. Use **Printer setup** to set
+   the Sonic Pad's IP address and firmware, and **Test** the connection.
+2. Heat test: from the printer's own screen, heat the nozzle to 210 °C and the belt to
+   60 °C and check both reach temperature.
+3. Homing test: send `G28` (Klipper) or `G28 X Y` (Marlin) from the console and watch it.
+   The gantry should home without the nozzle touching the belt. If the nozzle scrapes the
+   belt at Y=0, fix the Y endstop before printing; the slicer assumes Y=0 is the nozzle
+   just touching the belt.
+4. Print the **Belt angle & scale** test from **Calibrate** first: it is small, flat and
+   quick, and it checks the belt direction, the belt's steps/mm and the gantry angle. Stay
+   by the printer for the purge line and the first layers.
+5. Then a 20 mm cube at 0.20 standard. If the belt runs the wrong way (the part moves
+   towards the nozzle), stop and tick **Printer > Reverse belt direction**.
+6. Then the other calibration tests in order: temperature, flow, pressure advance,
+   retraction.
 
-**Stock Marlin:** choose **Printer > Firmware > Marlin (stock)**, or use
-`profiles/cr30-marlin-pla-standard.toml`.
+**Other things to know**
 
-**Arc fitting on Klipper:** if you turn on **Printer > Arc fitting**, add this to
-`printer.cfg` first:
+- **Max volumetric flow** defaults to 11 mm³/s for PLA, which suits the stock CR-30
+  hotend with a hardened or steel nozzle. If you see under-extrusion at speed, lower it.
+- Accelerations default to the reference config's 3000 mm/s². Raise them only after
+  tuning input shaping on the Sonic Pad.
+- **Stock Marlin:** choose **Marlin (stock)** in **Printer setup**, or use
+  `profiles/cr30-marlin-pla-standard.toml`.
+- **Arc fitting on Klipper:** if you turn on **Printer > Arc fitting**, add this to
+  `printer.cfg` first:
 
-```ini
-[gcode_arcs]
-resolution: 0.1
-```
+  ```ini
+  [gcode_arcs]
+  resolution: 0.1
+  ```
+
+- Profiles saved by an older version get the new start and end G-code when they load,
+  unless you edited them yourself.
 
 ## Using the app
 
-1. **Open...** a model or project, **Add model...** for more (or drag files onto the
-   window). New models go on the belt behind the ones already there; **Arrange** packs
-   them across and along the belt.
-2. Click an object to select it. Move it, rotate it (long parts should lie along Y,
-   along the belt) and scale it in the **Plate** panel. Red-tinted faces point down,
-   so check those with supports on.
-3. Optional: tick **Settings for this object** to give it its own walls, infill, flow,
-   fuzzy skin and so on. Use **Painting** to mark where supports must or must not go,
-   where the seam should (or should not) be, and which heights need fine layers;
-   **Enforce all downward faces** paints every steep underside at once. **Cut & repair**
+1. **Prepare.** Open a model or a project (or drag STL, 3MF or G-code files onto the
+   window), or try the sample bar. New models go on the belt behind the ones already
+   there; **Arrange** packs them across and along the belt.
+2. Click an object to select it. Move, rotate (long parts should lie along the belt; use
+   **Along belt**), scale, **Lay flat** or duplicate it from its card in the left panel.
+   Red-tinted faces point down, so check those with supports on.
+3. Optional: **Settings for this object** gives it its own walls, infill, flow, fuzzy
+   skin and so on. The **Paint** tool marks where supports must or must not go, where the
+   seam should (or should not) be, and which heights need fine layers. **Cut & repair**
    cuts the selected object, splits it into separate pieces, or repairs it.
-4. Choose a process and material preset, adjust settings, and click **Slice**.
-5. **Preview**: drag the layer sliders (or use the Up/Down keys), toggle feature types
-   in the legend, and switch **Solid toolpaths** off if your graphics card is slow.
-6. **Save G-code...** or **Send to Sonic Pad**. Enter the pad's IP address under
-   **Sonic Pad connection** first (it uses port 7125 unless you add one).
-   **Save project...** keeps everything for next time.
-7. **Printer** opens a live view of the Sonic Pad: progress, temperatures, webcam, and
-   pause / resume / cancel.
+4. Pick the filament and a quality (Detail, Standard, Speed) on the right. **Advanced**
+   shows every setting, with a search box. Then **Slice plate** (Ctrl+R).
+5. **Preview**: drag the layer slider (or use Up/Down), press play to watch the print
+   build up, click features in the legend to hide them, and colour by line width or
+   layer height. The summary shows the time, when it would finish, filament and cost,
+   time per feature, warnings and the G-code self-check.
+6. **Print on Sonic Pad** uploads and starts the print, **Add to queue** puts it in the
+   Sonic Pad's queue, **Save G-code to disk** saves the file. **Save project** (Ctrl+S)
+   keeps everything for next time.
+7. **Device** shows the Sonic Pad live: webcam, progress, temperatures with a graph,
+   pause / resume / cancel, a speed slider, the job queue and recent prints.
 
-**Calibrating.** With a new filament or nozzle, run the tests in the **Calibrate** menu in
-this order: belt angle & scale (once), temperature, flow ratio, pressure advance,
-retraction. Each one replaces the plate; slice and print it, then enter the best value in
-the results panel and click **Save to material profile**. Your nozzle isn't brass, so
+**Calibrating.** With a new filament or nozzle, run the tests on the **Calibrate** screen
+in this order: belt angle & scale (once), temperature, flow ratio, pressure advance,
+retraction. Each test loads in place of your plate (it comes back when you leave); print
+it, pick the best variant and click **Save to material**. Your nozzle isn't brass, so
 flow and pressure advance are worth doing before anything else.
 
 Mouse controls: left-drag orbits, right-drag pans, scroll zooms, click selects,
 double-click frames the plate. While painting: left-drag paints, right-drag orbits.
+Press **?** for every keyboard shortcut.
 
 ## Command line
 
@@ -179,6 +238,7 @@ cr30-slice figurine.stl --preset detail --adaptive --arcs
 cr30-slice part.stl --scarf --brim ears --infill-pattern adaptive-cubic
 cr30-slice --calibrate flow                       # also: pa, temp, retraction, belt
 cr30-slice --inspect print.gcode                  # stats of any G-code file
+cr30-slice --check print.gcode                    # replay it and report problems
 cr30-slice plate.3mf                              # a saved project keeps its settings
 cr30-slice --dump-config > my-profile.toml        # edit, then:
 cr30-slice model.3mf -c my-profile.toml
@@ -215,4 +275,9 @@ file and starts printing it, so only run it with the printer idle).
 - The webcam view shows snapshots every few seconds, not a live video stream.
 - Time estimates for opened G-code files from other slicers ignore acceleration, so they
   read short.
-- None of this has been tested on a real CR-30 yet. Start with the calibration prints.
+- Scarf seams ramp the flow, not the height: lowering the nozzle for a height ramp would
+  mean running the belt backwards, which a belt printer shouldn't do mid-layer.
+- The self-check knows the CR-30's reference limits, not your printer's actual config:
+  if your `printer.cfg` or `M503` shows different limits, change the printer settings to
+  match.
+- None of this has been tested on a real CR-30 yet. Follow the safe first test above.

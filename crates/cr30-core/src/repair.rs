@@ -2,7 +2,8 @@
 
 use crate::mesh::{Aabb, Mesh};
 use spade::{ConstrainedDelaunayTriangulation, Point2, Triangulation};
-use std::collections::{HashMap, VecDeque};
+use crate::geom::HashMap;
+use std::collections::VecDeque;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RepairReport {
@@ -88,7 +89,7 @@ fn inside_box(a: &Aabb, b: &Aabb) -> bool {
 
 /// Groups of triangles connected through shared edges.
 fn edge_components(tris: &[[u32; 3]]) -> Vec<Vec<usize>> {
-    let mut by_edge: HashMap<(u32, u32), Vec<usize>> = HashMap::new();
+    let mut by_edge: HashMap<(u32, u32), Vec<usize>> = HashMap::default();
     for (i, t) in tris.iter().enumerate() {
         for k in 0..3 {
             let (a, b) = (t[k], t[(k + 1) % 3]);
@@ -132,7 +133,7 @@ impl Mesh {
         // 1. weld vertices closer than 0.1 µm
         let n0 = self.vertices.len();
         let q = |x: f64| (x * 1e4).round() as i64;
-        let mut map: HashMap<[i64; 3], u32> = HashMap::with_capacity(n0);
+        let mut map: HashMap<[i64; 3], u32> = HashMap::with_capacity_and_hasher(n0, Default::default());
         let mut remap = vec![0u32; n0];
         let mut verts = Vec::with_capacity(n0);
         for (i, v) in self.vertices.iter().enumerate() {
@@ -143,7 +144,7 @@ impl Mesh {
             });
         }
         let mut tris: Vec<[u32; 3]> = Vec::with_capacity(self.triangles.len());
-        let mut seen: HashMap<[u32; 3], ()> = HashMap::with_capacity(self.triangles.len());
+        let mut seen: HashMap<[u32; 3], ()> = HashMap::with_capacity_and_hasher(self.triangles.len(), Default::default());
         for t in &self.triangles {
             let t = [remap[t[0] as usize], remap[t[1] as usize], remap[t[2] as usize]];
             // 2. flat triangles
@@ -163,7 +164,7 @@ impl Mesh {
         rep.merged_vertices = n0 - verts.len();
 
         // 4. consistent winding: neighbours must use shared edges in opposite directions
-        let mut by_edge: HashMap<(u32, u32), Vec<usize>> = HashMap::new();
+        let mut by_edge: HashMap<(u32, u32), Vec<usize>> = HashMap::default();
         for (i, t) in tris.iter().enumerate() {
             for k in 0..3 {
                 let (a, b) = (t[k], t[(k + 1) % 3]);
@@ -202,14 +203,14 @@ impl Mesh {
         }
 
         // 5. fill holes: chain boundary edges into loops and fan them from their centre
-        let mut count: HashMap<(u32, u32), u32> = HashMap::new();
+        let mut count: HashMap<(u32, u32), u32> = HashMap::default();
         for t in &tris {
             for k in 0..3 {
                 let (a, b) = (t[k], t[(k + 1) % 3]);
                 *count.entry((a.min(b), a.max(b))).or_default() += 1;
             }
         }
-        let mut next: HashMap<u32, Vec<u32>> = HashMap::new();
+        let mut next: HashMap<u32, Vec<u32>> = HashMap::default();
         for t in &tris {
             for k in 0..3 {
                 let (a, b) = (t[k], t[(k + 1) % 3]);
@@ -318,7 +319,7 @@ impl Mesh {
             }
             i
         };
-        let mut groups: HashMap<usize, Vec<usize>> = HashMap::new();
+        let mut groups: HashMap<usize, Vec<usize>> = HashMap::default();
         for (i, c) in comps.iter().enumerate() {
             groups.entry(root(i)).or_default().extend(c.iter().copied());
         }
@@ -328,7 +329,7 @@ impl Mesh {
     }
 
     fn subset(&self, tri_ids: &[usize]) -> Mesh {
-        let mut map: HashMap<u32, u32> = HashMap::new();
+        let mut map: HashMap<u32, u32> = HashMap::default();
         let mut m = Mesh::default();
         for &ti in tri_ids {
             let t = self.triangles[ti];
@@ -360,7 +361,7 @@ impl Mesh {
         }
         let side = |p: &[f64; 3]| -> f64 { p[axis] - value };
         let ds: Vec<f64> = verts.iter().map(side).collect();
-        let mut cut_vert: HashMap<(u32, u32), u32> = HashMap::new();
+        let mut cut_vert: HashMap<(u32, u32), u32> = HashMap::default();
         let mut below: Vec<[u32; 3]> = Vec::new();
         let mut above: Vec<[u32; 3]> = Vec::new();
         let mut segs: Vec<(u32, u32)> = Vec::new();
@@ -402,8 +403,8 @@ impl Mesh {
         let mut cap: Vec<[u32; 3]> = Vec::new();
         if !segs.is_empty() {
             let mut cdt: ConstrainedDelaunayTriangulation<Point2<f64>> = ConstrainedDelaunayTriangulation::new();
-            let mut handle_of: HashMap<u32, spade::handles::FixedVertexHandle> = HashMap::new();
-            let mut vert_of: HashMap<spade::handles::FixedVertexHandle, u32> = HashMap::new();
+            let mut handle_of: HashMap<u32, spade::handles::FixedVertexHandle> = HashMap::default();
+            let mut vert_of: HashMap<spade::handles::FixedVertexHandle, u32> = HashMap::default();
             for &(a, b) in &segs {
                 for i in [a, b] {
                     if handle_of.contains_key(&i) {
@@ -427,7 +428,7 @@ impl Mesh {
             // (outside) and flip each time a cut segment is crossed. Exact,
             // unlike a point-in-polygon test, which misjudges the slivers that
             // nearly collinear cut points make.
-            let mut state: HashMap<spade::handles::FixedFaceHandle<spade::handles::InnerTag>, bool> = HashMap::new();
+            let mut state: HashMap<spade::handles::FixedFaceHandle<spade::handles::InnerTag>, bool> = HashMap::default();
             let mut queue: std::collections::VecDeque<(spade::handles::FixedFaceHandle<spade::handles::InnerTag>, bool)> = Default::default();
             for f in cdt.inner_faces() {
                 for e in f.adjacent_edges() {
