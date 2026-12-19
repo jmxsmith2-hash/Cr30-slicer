@@ -6,7 +6,7 @@ use crate::scene::group;
 use crate::theme::{self, sb, Tone};
 use cr30_core::gcode::fmt_time;
 use cr30_core::settings::{
-    BrimType, Firmware, InfillPattern, MaterialSettings, ProcessSettings, SeamMode, Settings, SupportStyle, WallOrder,
+    BrimType, Firmware, InfillPattern, MaterialSettings, PrinterSettings, ProcessSettings, SeamMode, Settings, SupportStyle, WallOrder,
     DEFAULT_START_KLIPPER, DEFAULT_START_MARLIN,
 };
 use eframe::egui::{self, Color32, Margin, RichText, Stroke};
@@ -607,7 +607,7 @@ impl App {
                 ui.vertical(|ui| {
                     ui.label(RichText::new("Filament").size(11.5).color(theme::MUTED));
                     egui::ComboBox::from_id_salt("material").selected_text(sb(self.settings.material.name.clone())).width(170.0).show_ui(ui, |ui| {
-                        for m in MaterialSettings::presets() {
+                        for m in MaterialSettings::presets_for(self.settings.printer.bowden) {
                             let name = m.name.clone();
                             if ui.selectable_label(self.settings.material.name == name, &name).clicked() {
                                 self.settings.material = m;
@@ -621,6 +621,9 @@ impl App {
             });
             if self.settings.material.needs_enclosure() {
                 ui.label(RichText::new("ABS and ASA need an enclosure to stop warping.").size(11.5).color(theme::WARN));
+            }
+            if self.settings.printer.bowden && self.settings.material.struggles_in_bowden() {
+                ui.label(RichText::new("TPU buckles in a Bowden tube: print it slowly.").size(11.5).color(theme::WARN));
             }
         });
         ui.add_space(12.0);
@@ -861,6 +864,10 @@ impl App {
             f.num(ui, "Max acceleration", &mut pr.max_accel, 100.0..=30000.0, 100.0, "mm/s²");
             f.num(ui, "Max speed", &mut pr.max_speed, 10.0..=1000.0, 5.0, "mm/s");
             f.num(ui, "Square corner velocity", &mut pr.square_corner_velocity, 1.0..=30.0, 0.5, "mm/s");
+            if f.check(ui, "Bowden extruder", &mut pr.bowden, "Motor on the frame, filament through a tube (stock CR-30).") {
+                // Switching changes how far the filament has to be pulled back.
+                (pr.retract_length, pr.retract_speed) = PrinterSettings::default_retraction(pr.bowden);
+            }
             f.num(ui, "Retraction length", &mut pr.retract_length, 0.0..=10.0, 0.05, "mm");
             f.num(ui, "Retraction speed", &mut pr.retract_speed, 5.0..=150.0, 1.0, "mm/s");
             f.num(ui, "Wipe distance", &mut pr.wipe_distance, 0.0..=5.0, 0.1, "mm");

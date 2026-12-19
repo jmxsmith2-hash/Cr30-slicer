@@ -107,6 +107,10 @@ pub struct PrinterSettings {
     pub travel_accel: f64,
     /// Klipper square_corner_velocity / Marlin jerk equivalent, mm/s.
     pub square_corner_velocity: f64,
+    /// The extruder motor sits on the frame and pushes filament through a
+    /// PTFE tube (the stock CR-30). Bowden needs longer retractions and much
+    /// more pressure advance than a direct drive.
+    pub bowden: bool,
     pub retract_length: f64,
     pub retract_speed: f64,
     pub deretract_extra: f64,
@@ -140,8 +144,9 @@ impl Default for PrinterSettings {
             travel_speed: 250.0,
             travel_accel: 3000.0,
             square_corner_velocity: 5.0,
-            retract_length: 0.8,
-            retract_speed: 40.0,
+            bowden: true,
+            retract_length: Self::default_retraction(true).0,
+            retract_speed: Self::default_retraction(true).1,
             deretract_extra: 0.0,
             retract_min_travel: 1.5,
             wipe_distance: 1.0,
@@ -151,6 +156,14 @@ impl Default for PrinterSettings {
             end_gcode: DEFAULT_END.into(),
             moonraker_host: String::new(),
         }
+    }
+}
+
+impl PrinterSettings {
+    /// Starting retraction (length mm, speed mm/s) for the extruder type,
+    /// before the retraction calibration print.
+    pub fn default_retraction(bowden: bool) -> (f64, f64) {
+        if bowden { (5.0, 40.0) } else { (0.8, 40.0) }
     }
 }
 
@@ -430,6 +443,47 @@ impl MaterialSettings {
 
     pub fn presets() -> Vec<MaterialSettings> {
         vec![Self::pla(), Self::silk_pla(), Self::petg(), Self::tpu(), Self::abs(), Self::asa()]
+    }
+
+    /// The presets with pressure advance and retraction suited to the
+    /// extruder type. The plain presets are direct-drive values.
+    pub fn presets_for(bowden: bool) -> Vec<MaterialSettings> {
+        Self::presets().into_iter().map(|m| m.for_extruder(bowden)).collect()
+    }
+
+    /// Starting pressure advance and retraction for a Bowden extruder: the
+    /// tube adds a lot of springiness between the motor and the nozzle.
+    /// Direct drive keeps the preset's own values. Run the pressure advance
+    /// and retraction calibration prints to fine-tune either.
+    pub fn for_extruder(mut self, bowden: bool) -> Self {
+        if !bowden {
+            return self;
+        }
+        let kind = self.filament_type.to_ascii_uppercase();
+        let silk = self.name.to_ascii_lowercase().contains("silk");
+        self.pressure_advance = match kind.as_str() {
+            "PETG" => 0.6,
+            "TPU" => 0.0,
+            _ if silk => 0.55,
+            _ => 0.5,
+        };
+        if self.retract_length.is_some() {
+            let (len, speed) = match kind.as_str() {
+                "PETG" => (5.5, 35.0),
+                // Flexible filament compresses in the tube; long fast
+                // retractions just tangle it.
+                "TPU" => (2.0, 20.0),
+                _ => (5.0, 40.0),
+            };
+            self.retract_length = Some(len);
+            self.retract_speed = Some(speed);
+        }
+        self
+    }
+
+    /// TPU buckles in a Bowden tube unless it is printed slowly.
+    pub fn struggles_in_bowden(&self) -> bool {
+        self.filament_type.eq_ignore_ascii_case("TPU")
     }
 
     /// ABS and ASA warp and crack without an enclosure.
@@ -755,12 +809,21 @@ impl ObjectOverrides {
     }
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     pub printer: PrinterSettings,
     pub material: MaterialSettings,
     pub process: ProcessSettings,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        let printer = PrinterSettings::default();
+        // Material starting values depend on the extruder type.
+        let material = MaterialSettings::default().for_extruder(printer.bowden);
+        Settings { printer, material, process: ProcessSettings::default() }
+    }
 }
 
 impl Settings {
@@ -820,5 +883,29 @@ mod tests {
         let s2 = Settings::from_toml(&t).unwrap();
         assert_eq!(s2.process.wall_count, s.process.wall_count);
         assert!((s.belt_step() - 0.2 * 2f64.sqrt()).abs() < 1e-9);
+    }
+
+    #[test]
+    fn bowden_starting_values() {
+        let p = PrinterSettings::default();
+        assert!(p.bowden && p.retract_length >= 4.0);
+        // An old saved profile without the field loads as Bowden (the CR-30).
+        let s = Settings::from_toml("[printer]\nretract_length = 0.8\n").unwrap();
+        assert!(s.printer.bowden);
+        for m in MaterialSettings::presets_for(true) {
+            if m.struggles_in_bowden() {
+                assert_eq!(m.pressure_advance, 0.0);
+            } else {
+                assert!((0.4..=0.7).contains(&m.pressure_advance), "{}", m.name);
+            }
+            if let Some(r) = m.retract_length {
+                assert!(r >= 2.0, "{}", m.name);
+            }
+        }
+        assert!((Settings::default().material.pressure_advance - 0.5).abs() < 1e-9);
+        // Direct drive keeps the presets as they are.
+        let direct: Vec<f64> = MaterialSettings::presets_for(false).iter().map(|m| m.pressure_advance).collect();
+        let plain: Vec<f64> = MaterialSettings::presets().iter().map(|m| m.pressure_advance).collect();
+        assert_eq!(direct, plain);
     }
 }

@@ -178,9 +178,13 @@ pub fn build(kind: CalibrationKind, s: &Settings) -> Calibration {
                      Run it again centred on the new value for a finer result.";
         }
         CalibrationKind::PressureAdvance => {
-            let (start, step, n, cmd) = match s.printer.firmware {
-                Firmware::Klipper => (0.0, 0.01, 11, "pressure advance"),
-                Firmware::Marlin => (0.0, 0.02, 11, "linear advance K"),
+            // A Bowden tube needs roughly ten times the pressure advance of a
+            // direct drive, so the test spans a much wider range.
+            let (start, step, n, cmd) = match (s.printer.firmware, s.printer.bowden) {
+                (Firmware::Klipper, false) => (0.0, 0.01, 11, "pressure advance"),
+                (Firmware::Klipper, true) => (0.0, 0.1, 11, "pressure advance"),
+                (Firmware::Marlin, false) => (0.0, 0.02, 11, "linear advance K"),
+                (Firmware::Marlin, true) => (0.0, 0.15, 11, "linear advance K"),
             };
             let (meshes, at) = row(s, n, 5.0, 2.0, 10.0, |_, y| layer_block((bed - 30.0) * 0.5, 30.0, y, 5.0, 10.0, g));
             text += &format!(
@@ -245,7 +249,8 @@ pub fn build(kind: CalibrationKind, s: &Settings) -> Calibration {
             text += "Retraction: pairs of pillars printed one after another along the belt, each pair \
                      with a longer retraction. Look at the strings between the two pillars:\n";
             for (k, (m, a)) in meshes.into_iter().zip(at).enumerate() {
-                let r = 0.2 * (k + 1) as f64;
+                // Bowden: 1..8 mm. Direct drive: 0.2..1.6 mm.
+                let r = if s.printer.bowden { 1.0 } else { 0.2 } * (k + 1) as f64;
                 values.push(r);
                 plate.objects.push(PlateObject::new(format!("Retract {r:.1} mm"), m));
                 plate.changes.push(BeltChange { at: a, retract_length: Some(r), label: format!("retract {r:.1} mm"), ..Default::default() });
@@ -343,5 +348,20 @@ mod tests {
         let r = slice_plate(&c.plate, &s, &|_, _| {}).unwrap();
         let temps: Vec<&str> = r.gcode.lines().filter(|l| l.starts_with("M104 S2")).collect();
         assert!(temps.len() >= 7, "{temps:?}");
+    }
+
+    #[test]
+    fn ranges_follow_the_extruder() {
+        let mut s = Settings::default();
+        s.printer.bowden = true;
+        let pa = build(CalibrationKind::PressureAdvance, &s).values;
+        assert!(pa[0] == 0.0 && (pa[pa.len() - 1] - 1.0).abs() < 1e-9, "{pa:?}");
+        let rt = build(CalibrationKind::Retraction, &s).values;
+        assert!((rt[0] - 1.0).abs() < 1e-9 && (rt[rt.len() - 1] - 8.0).abs() < 1e-9, "{rt:?}");
+        s.printer.bowden = false;
+        let pa = build(CalibrationKind::PressureAdvance, &s).values;
+        assert!((pa[pa.len() - 1] - 0.1).abs() < 1e-9, "{pa:?}");
+        let rt = build(CalibrationKind::Retraction, &s).values;
+        assert!((rt[rt.len() - 1] - 1.6).abs() < 1e-9, "{rt:?}");
     }
 }

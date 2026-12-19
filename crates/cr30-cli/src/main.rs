@@ -110,6 +110,7 @@ fn run() -> Result<(), String> {
                     "asa" => M::asa(),
                     other => return Err(format!("unknown material {other}")),
                 }
+                .for_extruder(settings.printer.bowden);
             }
             "--copies" => settings.process.copies = parse(&next(&mut i)?)?,
             "--scale" => scale = parse(&next(&mut i)?)?,
