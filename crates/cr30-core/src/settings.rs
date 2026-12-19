@@ -15,6 +15,46 @@ pub enum InfillPattern {
     Grid,
     Gyroid,
     Honeycomb,
+    /// Three line sets forming tilted cubes: strong in every direction.
+    Cubic,
+    /// Cubic, getting sparser deep inside the part, away from walls and tops.
+    AdaptiveCubic,
+    /// Branches that only hold up top surfaces: least plastic, fastest.
+    Lightning,
+}
+
+impl InfillPattern {
+    pub fn all() -> [InfillPattern; 7] {
+        [
+            InfillPattern::Gyroid,
+            InfillPattern::Grid,
+            InfillPattern::Rectilinear,
+            InfillPattern::Honeycomb,
+            InfillPattern::Cubic,
+            InfillPattern::AdaptiveCubic,
+            InfillPattern::Lightning,
+        ]
+    }
+    pub fn label(&self) -> &'static str {
+        match self {
+            InfillPattern::Rectilinear => "Rectilinear",
+            InfillPattern::Grid => "Grid",
+            InfillPattern::Gyroid => "Gyroid",
+            InfillPattern::Honeycomb => "Honeycomb",
+            InfillPattern::Cubic => "Cubic",
+            InfillPattern::AdaptiveCubic => "Adaptive cubic",
+            InfillPattern::Lightning => "Lightning",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub enum BrimType {
+    None,
+    /// A flat ring on the belt around the part's footprint.
+    Outer,
+    /// Round pads on the footprint's corners only (easy to remove).
+    MouseEars,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -189,6 +229,13 @@ pub struct MaterialSettings {
     /// Material-specific retraction; `None` uses the printer's value.
     pub retract_length: Option<f64>,
     pub retract_speed: Option<f64>,
+    /// Fan while printing walls that overhang the layer below, %.
+    pub overhang_fan: f64,
+    /// Fan while printing support interfaces, % (more fan = easier removal).
+    pub support_interface_fan: f64,
+    /// Layers faster than this get more fan, ramping from fan_min up to
+    /// fan_max at min_layer_time, seconds.
+    pub full_fan_layer_time: f64,
 }
 
 impl Default for MaterialSettings {
@@ -215,6 +262,9 @@ impl Default for MaterialSettings {
             bridge_fan: 100.0,
             retract_length: None,
             retract_speed: None,
+            overhang_fan: 100.0,
+            support_interface_fan: 100.0,
+            full_fan_layer_time: 30.0,
         }
     }
 }
@@ -256,6 +306,9 @@ impl MaterialSettings {
             bridge_fan: 70.0,
             retract_length: Some(1.0),
             retract_speed: Some(35.0),
+            overhang_fan: 80.0,
+            support_interface_fan: 60.0,
+            full_fan_layer_time: 20.0,
         }
     }
 
@@ -280,6 +333,9 @@ impl MaterialSettings {
             bridge_fan: 100.0,
             retract_length: Some(0.4),
             retract_speed: Some(20.0),
+            overhang_fan: 100.0,
+            support_interface_fan: 80.0,
+            full_fan_layer_time: 30.0,
         }
     }
 
@@ -303,6 +359,9 @@ impl MaterialSettings {
             bridge_fan: 40.0,
             retract_length: Some(0.8),
             retract_speed: Some(40.0),
+            overhang_fan: 40.0,
+            support_interface_fan: 30.0,
+            full_fan_layer_time: 15.0,
         }
     }
 
@@ -420,6 +479,33 @@ pub struct ProcessSettings {
     pub ironing: bool,
     pub ironing_flow: f64,
     pub ironing_speed: f64,
+
+    // seams
+    /// Scarf seam: outer loops start low and thin and ramp up over
+    /// `scarf_length`, then the end overlaps the ramp, hiding the seam.
+    pub scarf_seam: bool,
+    pub scarf_length: f64,
+    /// Height the ramp starts at, as a fraction of the layer (0 = from the layer below).
+    pub scarf_start_height: f64,
+    pub scarf_steps: u32,
+
+    // fuzzy skin
+    pub fuzzy_skin: bool,
+    /// How far the outer wall wanders in and out, mm.
+    pub fuzzy_thickness: f64,
+    /// Distance between fuzzy points, mm.
+    pub fuzzy_point_distance: f64,
+
+    // belt grip
+    pub brim_type: BrimType,
+    pub brim_width: f64,
+    pub ear_diameter: f64,
+    pub brim_gap: f64,
+
+    /// Layer height used where the model is painted "fine layers", mm.
+    pub painted_layer_height: f64,
+    /// Lightning infill: how far branches may lean per layer, degrees.
+    pub lightning_angle: f64,
 }
 
 impl Default for ProcessSettings {
@@ -488,6 +574,19 @@ impl Default for ProcessSettings {
             ironing: false,
             ironing_flow: 0.12,
             ironing_speed: 40.0,
+            scarf_seam: false,
+            scarf_length: 10.0,
+            scarf_start_height: 0.0,
+            scarf_steps: 10,
+            fuzzy_skin: false,
+            fuzzy_thickness: 0.3,
+            fuzzy_point_distance: 0.8,
+            brim_type: BrimType::None,
+            brim_width: 5.0,
+            ear_diameter: 10.0,
+            brim_gap: 0.1,
+            painted_layer_height: 0.08,
+            lightning_angle: 40.0,
         }
     }
 }
@@ -558,6 +657,10 @@ pub struct ObjectOverrides {
     pub support_enabled: Option<bool>,
     pub seam: Option<SeamMode>,
     pub ironing: Option<bool>,
+    /// Flow ratio for this object only (used by the flow calibration).
+    pub flow_ratio: Option<f64>,
+    pub fuzzy_skin: Option<bool>,
+    pub scarf_seam: Option<bool>,
 }
 
 impl ObjectOverrides {
@@ -590,6 +693,12 @@ impl ObjectOverrides {
         }
         if let Some(v) = self.ironing {
             q.ironing = v;
+        }
+        if let Some(v) = self.fuzzy_skin {
+            q.fuzzy_skin = v;
+        }
+        if let Some(v) = self.scarf_seam {
+            q.scarf_seam = v;
         }
         q
     }
@@ -626,7 +735,11 @@ impl Settings {
     }
 
     pub fn with_overrides(&self, o: &ObjectOverrides) -> Settings {
-        Settings { printer: self.printer.clone(), material: self.material.clone(), process: o.apply(&self.process) }
+        let mut material = self.material.clone();
+        if let Some(f) = o.flow_ratio {
+            material.flow_ratio = f;
+        }
+        Settings { printer: self.printer.clone(), material, process: o.apply(&self.process) }
     }
 }
 

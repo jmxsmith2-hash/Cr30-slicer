@@ -14,6 +14,7 @@ pub enum Role {
     Ironing,
     Support,
     SupportInterface,
+    Brim,
 }
 
 impl Role {
@@ -29,9 +30,10 @@ impl Role {
             Role::Ironing => "Ironing",
             Role::Support => "Support",
             Role::SupportInterface => "Support interface",
+            Role::Brim => "Brim",
         }
     }
-    pub fn all() -> [Role; 10] {
+    pub fn all() -> [Role; 11] {
         [
             Role::OuterWall,
             Role::InnerWall,
@@ -43,6 +45,7 @@ impl Role {
             Role::Ironing,
             Role::Support,
             Role::SupportInterface,
+            Role::Brim,
         ]
     }
     /// Preview colour (sRGB).
@@ -58,6 +61,7 @@ impl Role {
             Role::Ironing => [120, 220, 200],
             Role::Support => [60, 200, 90],
             Role::SupportInterface => [40, 130, 255],
+            Role::Brim => [150, 150, 150],
         }
     }
 }

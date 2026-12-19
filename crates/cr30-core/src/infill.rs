@@ -7,7 +7,25 @@ use std::collections::HashMap;
 /// Parallel lines at `angle`, joined into zig-zags where the connection
 /// stays inside the region (fewer travels and retractions).
 pub fn rectilinear(region: &Shapes, angle: f64, spacing: f64, connect: bool) -> Vec<Vec<Point>> {
-    let segs = scanline_fill(region, angle, spacing, 0.0);
+    rectilinear_phase(region, angle, spacing, 0.0, connect)
+}
+
+/// Cubic infill: three line sets 60° apart. Each set slides sideways with
+/// height (z / √2), so stacked layers build tilted cube faces: equally strong
+/// in every direction. `spacing` is the spacing within each set.
+pub fn cubic(region: &Shapes, z: f64, spacing: f64) -> Vec<Vec<Point>> {
+    let mut out = Vec::new();
+    for k in 0..3 {
+        let angle = k as f64 * std::f64::consts::PI / 3.0 + std::f64::consts::FRAC_PI_6;
+        let phase = (z * std::f64::consts::FRAC_1_SQRT_2).rem_euclid(spacing);
+        out.extend(rectilinear_phase(region, angle, spacing, phase, false));
+    }
+    out
+}
+
+/// [`rectilinear`] with the lines shifted by `phase` (mm) across their direction.
+pub fn rectilinear_phase(region: &Shapes, angle: f64, spacing: f64, phase: f64, connect: bool) -> Vec<Vec<Point>> {
+    let segs = scanline_fill(region, angle, spacing, phase);
     if segs.is_empty() {
         return Vec::new();
     }
@@ -16,7 +34,7 @@ pub fn rectilinear(region: &Shapes, angle: f64, spacing: f64, connect: bool) -> 
     }
     // Group by scanline (segments come out in scan order already).
     let (s, c) = angle.sin_cos();
-    let key = |p: Point| ((-p[0] * s + p[1] * c) / spacing).round() as i64;
+    let key = |p: Point| ((-p[0] * s + p[1] * c - phase) / spacing).round() as i64;
     let mut lines: Vec<(i64, [Point; 2])> = segs.iter().map(|sg| (key(sg[0]), *sg)).collect();
     lines.sort_by(|a, b| a.0.cmp(&b.0));
     let grid = EdgeGrid::new(region, (spacing * 4.0).max(1.0));

@@ -3,6 +3,7 @@
 
 use crate::geom::{dist, EdgeGrid, Point};
 use crate::paths::{ExtrusionPath, LayerPaths, Role};
+use crate::pipeline::BeltChange;
 use crate::settings::{Firmware, Settings};
 use crate::slice::LayerSlice;
 use std::fmt::Write;
@@ -37,6 +38,18 @@ struct Writer<'a> {
     role_time: std::collections::HashMap<Role, f64>,
     filament_area: f64,
     last_loop: Option<Vec<Point>>,
+    /// Retraction length set by a calibration change.
+    retract_override: Option<f64>,
+}
+
+/// Where the current layer sits, for scarf seams.
+#[derive(Clone, Copy)]
+struct LayerZ {
+    /// Nozzle position on the belt (top of the layer).
+    top: f64,
+    step: f64,
+    /// Belt direction and scale for written Z values.
+    zsign: f64,
 }
 
 /// Cross-section of an extruded line (Slic3r's rounded rectangle model).
@@ -108,8 +121,13 @@ impl<'a> Writer<'a> {
         }
     }
 
+    fn retraction(&self) -> (f64, f64) {
+        let (len, speed) = self.s.retraction();
+        (self.retract_override.unwrap_or(len), speed)
+    }
+
     fn retract(&mut self) {
-        let (len, rspeed) = self.s.retraction();
+        let (len, rspeed) = self.retraction();
         if self.retracted || len <= 0.0 {
             return;
         }
@@ -170,7 +188,7 @@ impl<'a> Writer<'a> {
         if !self.retracted {
             return;
         }
-        let (rlen, rspeed) = self.s.retraction();
+        let (rlen, rspeed) = self.retraction();
         let len = rlen + self.s.printer.deretract_extra;
         let f = rspeed * 60.0;
         self.line(&format!("G1 E{len:.5} F{f:.0}"));
@@ -219,6 +237,7 @@ impl<'a> Writer<'a> {
         accel: f64,
         speed_factor: f64,
         layer_initial: bool,
+        lz: LayerZ,
     ) {
         let s = self.s;
         let p = &s.process;
@@ -253,33 +272,100 @@ impl<'a> Writer<'a> {
             a * path.flow * m.flow_ratio
         };
 
-        let mut seq: Vec<Point> = pts.clone();
+        // Scarf seam: the outer loop starts low and thin, ramps up to full
+        // height, and its end runs over the ramp again, filling it in.
+        let scarf = p.scarf_seam
+            && path.closed
+            && path.role == Role::OuterWall
+            && !initial
+            && p.scarf_length > 0.5
+            && lz.step > 0.0
+            && path.length() > p.scarf_length * 2.5;
+        // Points to visit, each with the index of the original segment that starts there.
+        let mut seq: Vec<(Point, usize)> = pts.iter().copied().zip(0..).collect();
         if path.closed {
-            seq.push(pts[0]);
+            seq.push((pts[0], pts.len() - 1));
             // Small seam gap on outer walls hides the start/end blob.
-            if path.role == Role::OuterWall {
+            if path.role == Role::OuterWall && !scarf {
                 let gap = 0.12 * path.width;
                 let n = seq.len();
-                let a = seq[n - 2];
-                let b = seq[n - 1];
+                let a = seq[n - 2].0;
+                let b = seq[n - 1].0;
                 let d = dist(a, b);
                 if d > gap * 2.0 {
                     let t = (d - gap) / d;
-                    seq[n - 1] = [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
+                    seq[n - 1].0 = [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
                 }
             }
         }
+        let perimeter = path.length();
+        let scarf_len = p.scarf_length;
+        let sh = p.scarf_start_height.clamp(0.0, 0.9);
+        if scarf {
+            // Run on over the start of the loop for the overlap.
+            let mut left = scarf_len;
+            for j in 0..pts.len() {
+                let a = pts[j];
+                let b = pts[(j + 1) % pts.len()];
+                let d = dist(a, b);
+                if d >= left {
+                    let t = left / d.max(1e-9);
+                    seq.push(([a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t], j));
+                    break;
+                }
+                left -= d;
+                seq.push((b, j + 1));
+            }
+            // Split the ramps into small steps.
+            let step_len = scarf_len / p.scarf_steps.max(2) as f64;
+            let mut fine: Vec<(Point, usize)> = vec![seq[0]];
+            let mut arc = 0.0;
+            for k in 1..seq.len() {
+                let (a, ja) = seq[k - 1];
+                let (b, _) = seq[k];
+                let d = dist(a, b);
+                let in_ramp = |s0: f64| s0 < scarf_len || s0 + d > perimeter;
+                if d > step_len && in_ramp(arc) {
+                    let cnt = (d / step_len).ceil() as usize;
+                    for q in 1..cnt {
+                        let t = q as f64 / cnt as f64;
+                        fine.push(([a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t], ja));
+                    }
+                }
+                fine.push(seq[k]);
+                arc += d;
+            }
+            seq = fine;
+        }
+        // (flow multiplier, nozzle Z) at arc length `at` along the scarf loop
+        let ramp = |mid: f64, end: f64| -> (f64, f64) {
+            if !scarf {
+                return (1.0, lz.top);
+            }
+            if mid < scarf_len {
+                let f = sh + (1.0 - sh) * mid / scarf_len;
+                let fe = sh + (1.0 - sh) * (end / scarf_len).min(1.0);
+                (f, lz.top - lz.step * (1.0 - fe))
+            } else if mid > perimeter {
+                ((1.0 - sh) * (1.0 - ((mid - perimeter) / scarf_len).min(1.0)), lz.top)
+            } else {
+                (1.0, lz.top)
+            }
+        };
         let band = p.belt_contact_band;
         // Work out every segment first, then write them (arcs need look-ahead).
         let mut segs: Vec<Seg> = Vec::with_capacity(seq.len());
+        let mut arc = 0.0;
         for j in 0..seq.len() - 1 {
-            let a = seq[j];
-            let b = seq[j + 1];
+            let (a, orig) = seq[j];
+            let b = seq[j + 1].0;
             let d = dist(a, b);
             if d < 1e-5 {
                 continue;
             }
-            let area = seg_area(j.min(pts.len() - 1));
+            let (ramp_flow, z) = ramp(arc + d * 0.5, arc + d);
+            arc += d;
+            let area = seg_area(orig.min(pts.len() - 1));
             let mut v = speed;
             // Volumetric limit: never ask the hotend for more plastic than it can melt.
             if area > 0.0 && slowable {
@@ -288,19 +374,30 @@ impl<'a> Writer<'a> {
             if slowable {
                 v = (v * speed_factor).max(m.min_print_speed.min(v));
             }
-            let mut flow_mul = 1.0;
+            let mut flow_mul = ramp_flow;
             if a[1] < band && b[1] < band {
                 // Lines touching the belt: this is what holds the part down.
                 v = v.min(p.belt_contact_speed);
-                flow_mul = p.belt_contact_flow;
+                flow_mul *= p.belt_contact_flow;
             }
             if let Some(ov) = &path.overhang {
-                if ov.get(j).copied().unwrap_or(false) {
+                if ov.get(orig).copied().unwrap_or(false) {
                     v = v.min(p.overhang_speed);
                 }
             }
             let e = d * area * flow_mul * fil_per_mm3;
-            segs.push(Seg { from: a, to: b, d, e, f: (v * 60.0).round() });
+            segs.push(Seg { from: a, to: b, d, e, f: (v * 60.0).round(), z });
+        }
+        let seq: Vec<Point> = seq.into_iter().map(|q| q.0).collect();
+        let mut cur_z = lz.top;
+        if scarf {
+            if let Some(first) = segs.first() {
+                // Drop to where the ramp starts before extruding.
+                let z0 = lz.top - lz.step * (1.0 - sh);
+                let _ = first;
+                self.line(&format!("G1 Z{:.4} F1200", z0 * lz.zsign));
+                cur_z = z0;
+            }
         }
         let arcs = s.printer.arc_fitting && path.role != Role::Ironing && segs.len() >= 3;
         let mut cur_f = -1.0;
@@ -338,12 +435,17 @@ impl<'a> Writer<'a> {
                 }
             }
             let sg = segs[j];
-            if (sg.f - cur_f).abs() > 0.5 {
-                self.line(&format!("G1 X{:.3} Y{:.3} E{:.5} F{:.0}", sg.to[0], sg.to[1], sg.e, sg.f));
-                cur_f = sg.f;
-            } else {
-                self.line(&format!("G1 X{:.3} Y{:.3} E{:.5}", sg.to[0], sg.to[1], sg.e));
+            let mut line = format!("G1 X{:.3} Y{:.3}", sg.to[0], sg.to[1]);
+            if (sg.z - cur_z).abs() > 1e-6 {
+                let _ = write!(line, " Z{:.4}", sg.z * lz.zsign);
+                cur_z = sg.z;
             }
+            let _ = write!(line, " E{:.5}", sg.e);
+            if (sg.f - cur_f).abs() > 0.5 {
+                let _ = write!(line, " F{:.0}", sg.f);
+                cur_f = sg.f;
+            }
+            self.line(&line);
             let scv = s.printer.square_corner_velocity;
             let dir = |k: usize| {
                 let g = &segs[k];
@@ -370,6 +472,8 @@ struct Seg {
     d: f64,
     e: f64,
     f: f64,
+    /// Nozzle Z at the end of the segment (differs from the layer only on scarf seams).
+    z: f64,
 }
 
 struct ArcFit {
@@ -400,6 +504,7 @@ fn fit_arc(segs: &[Seg], start: usize, tol: f64) -> Option<ArcFit> {
     const MAX_SEGS: usize = 400;
     let flow = |s: &Seg| s.e / s.d;
     let f0 = segs[start].f;
+    let z0 = segs[start].z;
     let fl0 = flow(&segs[start]);
     let check = |end: usize| -> Option<ArcFit> {
         // points: segs[start].from, then every .to up to end-1
@@ -415,7 +520,7 @@ fn fit_arc(segs: &[Seg], start: usize, tol: f64) -> Option<ArcFit> {
         let ccw = cross(p0, segs[start].to) > 0.0;
         let mut sweep = 0.0;
         for sg in &segs[start..end] {
-            if sg.f != f0 || (flow(sg) - fl0).abs() > fl0 * 0.01 + 1e-9 {
+            if sg.f != f0 || sg.z != z0 || (flow(sg) - fl0).abs() > fl0 * 0.01 + 1e-9 {
                 return None;
             }
             if (dist(c, sg.to) - r).abs() > tol {
@@ -466,6 +571,7 @@ fn role_speed_accel(s: &Settings, r: Role) -> (f64, f64) {
         Role::Bridge => (p.bridge_speed, p.top_accel),
         Role::Ironing => (p.ironing_speed, p.top_accel),
         Role::Support | Role::SupportInterface => (p.support_speed, p.infill_accel),
+        Role::Brim => (p.belt_contact_speed, p.initial_layer_accel),
     }
 }
 
@@ -481,6 +587,7 @@ fn type_comment(r: Role) -> &'static str {
         Role::Ironing => "Ironing",
         Role::Support => "Support material",
         Role::SupportInterface => "Support material interface",
+        Role::Brim => "Skirt/Brim",
     }
 }
 
@@ -508,7 +615,16 @@ fn template(src: &str, s: &Settings) -> String {
 
 /// `slices` is the union of every object per layer (used to keep travel
 /// moves inside the parts).
-pub fn write_gcode(s: &Settings, layers: &[LayerPaths], slices: &[LayerSlice]) -> GcodeOutput {
+///
+/// `changes` are calibration settings that switch at belt positions
+/// (absolute machine Z); `z_origin` is the absolute position of layer z = 0.
+pub fn write_gcode(
+    s: &Settings,
+    layers: &[LayerPaths],
+    slices: &[LayerSlice],
+    changes: &[BeltChange],
+    z_origin: f64,
+) -> GcodeOutput {
     let pr = &s.printer;
     let mut w = Writer {
         s,
@@ -524,7 +640,13 @@ pub fn write_gcode(s: &Settings, layers: &[LayerPaths], slices: &[LayerSlice]) -
         role_time: Default::default(),
         filament_area: std::f64::consts::PI * (pr.filament_diameter / 2.0).powi(2),
         last_loop: None,
+        retract_override: None,
     };
+    let mut changes: Vec<&BeltChange> = changes.iter().collect();
+    changes.sort_by(|a, b| a.at.partial_cmp(&b.at).unwrap());
+    let mut next_change = 0;
+    let mut target_temp = s.material.nozzle_temp;
+    let mut fan_override: Option<f64> = None;
 
     w.line("; generated by CR30 Slicer (Rust) for the Creality CR-30 belt printer");
     w.line(&format!("; printer = {}", pr.name));
@@ -575,8 +697,32 @@ pub fn write_gcode(s: &Settings, layers: &[LayerPaths], slices: &[LayerSlice]) -
         w.line(&format!(";Z:{:.3}", top));
         w.line(&format!(";HEIGHT:{:.3}", layer.height));
         w.line(&format!("; layer {} of {}", li + 1, n_layers));
+        // Calibration changes that start in this layer.
+        while next_change < changes.len() && changes[next_change].at <= z_origin + top {
+            let c = changes[next_change];
+            next_change += 1;
+            w.line(&format!("; calibration: {}", if c.label.is_empty() { "change" } else { &c.label }));
+            if let Some(t) = c.nozzle_temp {
+                target_temp = t;
+                if li >= s.process.initial_layers as usize {
+                    w.line(&format!("M104 S{t:.0}"));
+                }
+            }
+            if let Some(k) = c.pressure_advance {
+                match pr.firmware {
+                    Firmware::Klipper => w.line(&format!("SET_PRESSURE_ADVANCE ADVANCE={k:.4}")),
+                    Firmware::Marlin => w.line(&format!("M900 K{k:.4}")),
+                }
+            }
+            if let Some(r) = c.retract_length {
+                w.retract_override = Some(r);
+            }
+            if let Some(f) = c.fan {
+                fan_override = Some(f);
+            }
+        }
         if li == s.process.initial_layers as usize {
-            w.line(&format!("M104 S{:.0}", s.material.nozzle_temp));
+            w.line(&format!("M104 S{:.0}", target_temp));
         }
         w.line(&format!("G1 Z{:.4} F1200", z));
         w.time += (top - w.z).abs() / 20.0;
@@ -588,13 +734,21 @@ pub fn write_gcode(s: &Settings, layers: &[LayerPaths], slices: &[LayerSlice]) -
         if s.material.min_layer_time > 0.0 && lt < s.material.min_layer_time && lt > 0.0 {
             factor = lt / s.material.min_layer_time;
         }
-        let fan_off = li < s.material.fan_off_first_layers as usize;
+        let mat = &s.material;
+        let fan_off = li < mat.fan_off_first_layers as usize;
+        // More fan for quicker layers: fan_max at min_layer_time (or faster),
+        // easing down to fan_min at full_fan_layer_time.
         let layer_fan = if fan_off {
             0.0
-        } else if factor < 1.0 {
-            s.material.fan_max
+        } else if let Some(f) = fan_override {
+            f
+        } else if factor < 1.0 || lt <= mat.min_layer_time {
+            mat.fan_max
+        } else if lt < mat.full_fan_layer_time && mat.full_fan_layer_time > mat.min_layer_time {
+            let k = (lt - mat.min_layer_time) / (mat.full_fan_layer_time - mat.min_layer_time);
+            mat.fan_max + (mat.fan_min - mat.fan_max) * k
         } else {
-            s.material.fan_min
+            mat.fan_min
         };
         w.set_fan(layer_fan);
         let layer_initial = li < s.process.initial_layers as usize;
@@ -612,12 +766,23 @@ pub fn write_gcode(s: &Settings, layers: &[LayerPaths], slices: &[LayerSlice]) -
             let support_role = matches!(path.role, Role::Support | Role::SupportInterface);
             w.travel(path.first(), if support_role { None } else { grid.as_ref() });
             w.unretract();
-            // Bridges and steep overhangs need all the cooling they can get.
-            let boost = !fan_off
-                && (path.role == Role::Bridge || path.overhang.as_ref().is_some_and(|o| o.iter().any(|x| *x)));
-            w.set_fan(if boost { s.material.bridge_fan.max(layer_fan) } else { layer_fan });
+            // Cooling per feature: bridges and overhangs want more air,
+            // support interfaces their own amount.
+            let overhang = path.overhang.as_ref().is_some_and(|o| o.iter().any(|x| *x));
+            let fan = if fan_off || fan_override.is_some() {
+                layer_fan
+            } else if path.role == Role::Bridge {
+                mat.bridge_fan.max(layer_fan)
+            } else if overhang {
+                mat.overhang_fan.max(layer_fan)
+            } else if path.role == Role::SupportInterface {
+                mat.support_interface_fan
+            } else {
+                layer_fan
+            };
+            w.set_fan(fan);
             let (v, a) = role_speed_accel(s, path.role);
-            w.extrude_path(path, layer.height, v, a, factor, layer_initial);
+            w.extrude_path(path, layer.height, v, a, factor, layer_initial, LayerZ { top, step: layer.step, zsign });
         }
         w.retract();
     }
@@ -701,7 +866,7 @@ mod tests {
             .windows(2)
             .map(|w| {
                 let d = dist(w[0], w[1]);
-                Seg { from: w[0], to: w[1], d, e: d * 0.03, f: 3000.0 }
+                Seg { from: w[0], to: w[1], d, e: d * 0.03, f: 3000.0, z: 0.0 }
             })
             .collect();
         let fit = fit_arc(&segs, 0, 0.05).expect("arc");
@@ -710,7 +875,7 @@ mod tests {
         assert!(fit.ccw);
         // a straight line is not an arc
         let line: Vec<Seg> = (0..5)
-            .map(|k| Seg { from: [k as f64, 0.0], to: [k as f64 + 1.0, 0.0], d: 1.0, e: 0.03, f: 3000.0 })
+            .map(|k| Seg { from: [k as f64, 0.0], to: [k as f64 + 1.0, 0.0], d: 1.0, e: 0.03, f: 3000.0, z: 0.0 })
             .collect();
         assert!(fit_arc(&line, 0, 0.05).is_none());
     }

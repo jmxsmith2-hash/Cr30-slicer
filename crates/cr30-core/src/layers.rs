@@ -15,6 +15,17 @@ pub struct ObjectLayers {
     /// Effective settings (process profile + the object's overrides).
     pub s: Settings,
     pub slices: Vec<LayerSlice>,
+    /// Painted "seam here" / "no seam" regions per layer (empty if unpainted).
+    pub seam_enforce: Vec<Shapes>,
+    pub seam_block: Vec<Shapes>,
+    /// Lightning infill lines per layer (empty unless the pattern is Lightning).
+    pub lightning: Vec<Vec<Vec<Point>>>,
+}
+
+impl ObjectLayers {
+    pub fn new(s: Settings, slices: Vec<LayerSlice>) -> Self {
+        ObjectLayers { s, slices, seam_enforce: Vec::new(), seam_block: Vec::new(), lightning: Vec::new() }
+    }
 }
 
 pub struct LayerCtx<'a> {
@@ -25,12 +36,14 @@ pub struct LayerCtx<'a> {
     pub supports: &'a [SupportLayer],
     /// Seam target X (to the right of every part) for aligned seams.
     pub seam_x: f64,
+    /// Brim lines on the belt, per layer (may be empty).
+    pub brims: &'a [Vec<ExtrusionPath>],
 }
 
 /// Regions shared by all islands of one object in a layer.
-struct LayerRegions {
+pub(crate) struct LayerRegions {
     /// Area that needs no solid skin (covered above, below and along the gantry).
-    cover: Shapes,
+    pub(crate) cover: Shapes,
     /// Exposed top-type surfaces (get top speed / ironing).
     top_exposed: Shapes,
     /// Previous layer shifted along the layer normal (what this layer rests on).
@@ -56,7 +69,7 @@ fn intersect_range(slices: &[LayerSlice], range: std::ops::Range<i64>) -> Shapes
     acc.unwrap_or_default()
 }
 
-fn layer_regions(s: &Settings, t: &BeltTransform, slices: &[LayerSlice], i: usize) -> LayerRegions {
+pub(crate) fn layer_regions(s: &Settings, t: &BeltTransform, slices: &[LayerSlice], i: usize) -> LayerRegions {
     let p = &s.process;
     let h = p.layer_height;
     let shapes = &slices[i].shapes;
@@ -99,6 +112,14 @@ struct Island {
     centre: Point,
     wall_order: WallOrder,
     seam: SeamMode,
+    /// Index into the layer's seam paint grids.
+    obj: usize,
+}
+
+/// Painted seam regions of one object in one layer.
+struct SeamPaint {
+    enforce: Option<EdgeGrid>,
+    block: Option<EdgeGrid>,
 }
 
 pub fn build_layer(ctx: &LayerCtx, i: usize) -> LayerPaths {
@@ -108,20 +129,39 @@ pub fn build_layer(ctx: &LayerCtx, i: usize) -> LayerPaths {
     let (z, height, step) = first.map(|l| (l.z, l.height, l.step)).unwrap_or((0.0, p.layer_height, 0.0));
     let mut out = LayerPaths { index: i, z, height, step, paths: Vec::new() };
 
-    // Supports first: they hold up what we print next.
+    // Brim first (on the belt, ahead of everything), then supports: they
+    // hold up what we print next.
+    if let Some(b) = ctx.brims.get(i) {
+        out.paths.extend(b.iter().cloned());
+    }
     if let Some(sup) = ctx.supports.get(i) {
         out.paths.extend(support_paths(s, sup, i));
     }
 
     let mut islands: Vec<Island> = Vec::new();
-    for obj in ctx.objects {
+    let mut seam_paint: Vec<SeamPaint> = Vec::new();
+    for (oi, obj) in ctx.objects.iter().enumerate() {
+        let reach = obj.s.process.wall_count.max(1) as f64 * obj.s.process.line_width + obj.s.process.line_width;
+        let grid = |v: &Vec<Shapes>, grow: f64| {
+            v.get(i).filter(|r| !r.is_empty()).map(|r| EdgeGrid::new(&geom::offset(r, grow), 2.0))
+        };
+        // Inner loops look for their seam near the painted surface too.
+        seam_paint.push(SeamPaint { enforce: grid(&obj.seam_enforce, reach), block: grid(&obj.seam_block, reach * 0.5) });
         let Some(sl) = obj.slices.get(i) else { continue };
         if sl.shapes.is_empty() {
             continue;
         }
         let regions = layer_regions(&obj.s, &ctx.t, &obj.slices, i);
+        let flow = obj.s.material.flow_ratio / s.material.flow_ratio.max(1e-6);
         for shape in &sl.shapes {
-            islands.push(build_island(obj, ctx.seam_x, i, &regions, vec![shape.clone()]));
+            let mut isl = build_island(obj, &ctx.t, i, &regions, vec![shape.clone()]);
+            isl.obj = oi;
+            if (flow - 1.0).abs() > 1e-9 {
+                for p in isl.walls.iter_mut().flatten().chain(&mut isl.thin).chain(&mut isl.gaps).chain(&mut isl.fills) {
+                    p.flow *= flow;
+                }
+            }
+            islands.push(isl);
         }
     }
 
@@ -162,7 +202,8 @@ pub fn build_layer(ctx: &LayerCtx, i: usize) -> LayerPaths {
                     .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap())
                     .unwrap();
                 let mut l = loops.swap_remove(li);
-                set_seam(&mut l, isl.seam, pos, ctx.seam_x, i);
+                let sp = &seam_paint[isl.obj];
+                set_seam(&mut l, isl.seam, pos, ctx.seam_x, i, sp.enforce.as_ref(), sp.block.as_ref());
                 pos = l.last();
                 out.paths.push(l);
             }
@@ -394,10 +435,9 @@ fn mark_overhangs(path: &mut ExtrusionPath, g: &EdgeGrid) {
     path.overhang = if flags.iter().any(|f| *f) { Some(flags) } else { None };
 }
 
-fn build_island(obj: &ObjectLayers, seam_x: f64, i: usize, regions: &LayerRegions, island: Shapes) -> Island {
+fn build_island(obj: &ObjectLayers, t: &BeltTransform, i: usize, regions: &LayerRegions, island: Shapes) -> Island {
     let s = &obj.s;
     let p = &s.process;
-    let _ = seam_x;
     let n_init = p.initial_layers.max(1) as i64;
     let back = i as i64 - n_init;
     let initial = if back < 0 {
@@ -430,6 +470,13 @@ fn build_island(obj: &ObjectLayers, seam_x: f64, i: usize, regions: &LayerRegion
     } else {
         fixed_walls(p, &island, w, wo, initial)
     };
+    if p.fuzzy_skin && !initial {
+        if let Some(outer) = walls.first_mut() {
+            for (k, path) in outer.iter_mut().enumerate() {
+                fuzzify(path, p.fuzzy_thickness, p.fuzzy_point_distance, (i as u64) << 20 ^ k as u64);
+            }
+        }
+    }
     if let (Some(outer), Some(g)) = (walls.first_mut(), &regions.prev_grid) {
         for path in outer.iter_mut() {
             mark_overhangs(path, g);
@@ -506,6 +553,17 @@ fn build_island(obj: &ObjectLayers, seam_x: f64, i: usize, regions: &LayerRegion
                 }
                 InfillPattern::Gyroid => infill::gyroid(&sparse_clip, obj.slices[i].z, spacing),
                 InfillPattern::Honeycomb => honeycomb(&sparse_clip, spacing, i),
+                InfillPattern::Cubic => infill::cubic(&sparse_clip, obj.slices[i].z * t.sin, spacing * 3.0),
+                InfillPattern::AdaptiveCubic => {
+                    adaptive_cubic(obj, t, i, &sparse_clip, &regions.top_exposed, spacing * 3.0, w)
+                }
+                InfillPattern::Lightning => match obj.lightning.get(i) {
+                    Some(lines) if !lines.is_empty() => {
+                        let g = EdgeGrid::new(&geom::offset(&sparse_clip, w * 0.3), (spacing * 2.0).max(1.0));
+                        lines.iter().flat_map(|l| g.clip_polyline(l)).collect()
+                    }
+                    _ => Vec::new(),
+                },
             };
             for l in lines {
                 let mut e = ExtrusionPath::new(Role::SparseInfill, l, false, w);
@@ -524,6 +582,107 @@ fn build_island(obj: &ObjectLayers, seam_x: f64, i: usize, regions: &LayerRegion
         centre: [(bb.min[0] + bb.max[0]) * 0.5, (bb.min[1] + bb.max[1]) * 0.5],
         wall_order: p.wall_order,
         seam: p.seam,
+        obj: 0,
+    }
+}
+
+/// Adaptive cubic: full density near walls and top/bottom skins, then half
+/// and a quarter density deeper inside. Sparser lines are every other line
+/// of the denser set, so they join up at the borders.
+fn adaptive_cubic(
+    obj: &ObjectLayers,
+    t: &BeltTransform,
+    i: usize,
+    region: &Shapes,
+    top: &Shapes,
+    spacing: f64,
+    w: f64,
+) -> Vec<Vec<Point>> {
+    let z = obj.slices[i].z * t.sin;
+    let mut out = Vec::new();
+    let mut rest = region.clone();
+    // How deep a point is: distance to the layer's walls, and how many
+    // layers above and below still contain it.
+    for level in 1..=2 {
+        let d = spacing * level as f64;
+        let k = (d / obj.s.process.layer_height.max(0.05)).ceil() as i64;
+        let ii = i as i64;
+        // Layers d above and below (and halfway), moved into this layer's
+        // frame: on a belt, stacked layers shift along the gantry.
+        let mut core: Shapes = obj.slices[i].shapes.clone();
+        for j in [ii - k, ii - k / 2, ii + k / 2, ii + k] {
+            if j < 0 || j as usize >= obj.slices.len() {
+                core.clear();
+                break;
+            }
+            let sl = &obj.slices[j as usize];
+            let moved = geom::translate(&sl.shapes, 0.0, t.normal_shift_dz(obj.slices[i].z - sl.z));
+            core = geom::intersection(&core, &moved);
+            if core.is_empty() {
+                break;
+            }
+        }
+        if core.is_empty() {
+            break;
+        }
+        core = geom::offset(&core, -d);
+        core = geom::difference(&core, &geom::offset(top, d));
+        let core = geom::intersection(&rest, &core);
+        let core = geom::opening(&core, w);
+        if core.is_empty() {
+            break;
+        }
+        let band = geom::difference(&rest, &core);
+        out.extend(infill::cubic(&band, z, spacing * (1 << (level - 1)) as f64));
+        rest = core;
+    }
+    out.extend(infill::cubic(&rest, z, spacing * if out.is_empty() { 1.0 } else { 4.0 }));
+    out
+}
+
+/// Make an outer wall wander randomly in and out (fuzzy skin).
+fn fuzzify(path: &mut ExtrusionPath, thickness: f64, step: f64, seed: u64) {
+    let pts = &path.points;
+    let n = pts.len();
+    if n < 3 || thickness <= 0.0 || step <= 0.05 {
+        return;
+    }
+    let mut rng = seed.wrapping_mul(0x9E3779B97F4A7C15) | 1;
+    let mut next = || {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        (rng >> 11) as f64 / (1u64 << 53) as f64
+    };
+    let mut out = Vec::new();
+    let mut widths = Vec::new();
+    let mut carry = step * next(); // don't start every loop on the same pattern
+    for j in 0..n {
+        let a = pts[j];
+        let b = pts[(j + 1) % n];
+        let d = dist(a, b);
+        if d < 1e-9 {
+            continue;
+        }
+        let (ux, uy) = ((b[0] - a[0]) / d, (b[1] - a[1]) / d);
+        let mut s = carry;
+        while s < d {
+            let off = (next() - 0.5) * thickness;
+            out.push([a[0] + ux * s + uy * off, a[1] + uy * s - ux * off]);
+            if let Some(wv) = &path.widths {
+                let (wa, wb) = (wv[j], wv[(j + 1) % n]);
+                widths.push(wa + (wb - wa) * s / d);
+            }
+            s += step * (0.75 + 0.5 * next());
+        }
+        carry = s - d;
+    }
+    if out.len() >= 3 {
+        path.points = out;
+        path.overhang = None;
+        if path.widths.is_some() {
+            path.widths = Some(widths);
+        }
     }
 }
 
@@ -558,13 +717,71 @@ fn honeycomb(region: &Shapes, spacing: f64, layer: usize) -> Vec<Vec<Point>> {
     lines.iter().flat_map(|l| grid.clip_polyline(l)).collect()
 }
 
-/// Rotate a closed loop so it starts at the chosen seam vertex.
-fn set_seam(path: &mut ExtrusionPath, mode: SeamMode, pos: Point, seam_x: f64, layer: usize) {
-    let pts = &path.points;
-    let n = pts.len();
-    if n < 3 {
+/// Add a vertex inside `g` on segments that pass through it but have no
+/// vertex there (so a painted seam on a long straight wall can be used).
+fn add_points_in(path: &mut ExtrusionPath, g: &EdgeGrid) {
+    let n = path.points.len();
+    if path.points.iter().any(|q| g.contains(*q)) {
         return;
     }
+    let mut j = 0;
+    let mut added = 0;
+    while j < path.points.len() && added < 8 {
+        let m = path.points.len();
+        let a = path.points[j];
+        let b = path.points[(j + 1) % m];
+        let hit = [0.5, 0.25, 0.75, 0.125, 0.375, 0.625, 0.875]
+            .into_iter()
+            .find(|&t| g.contains([a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]));
+        if let Some(t) = hit {
+            path.points.insert(j + 1, [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]);
+            if let Some(wv) = path.widths.as_mut() {
+                let (wa, wb) = (wv[j], wv[(j + 1) % m]);
+                wv.insert(j + 1, wa + (wb - wa) * t);
+            }
+            if let Some(o) = path.overhang.as_mut() {
+                let f = o[j];
+                o.insert(j + 1, f);
+            }
+            added += 1;
+            j += 1;
+        }
+        j += 1;
+    }
+    let _ = n;
+}
+
+/// Rotate a closed loop so it starts at the chosen seam vertex.
+fn set_seam(
+    path: &mut ExtrusionPath,
+    mode: SeamMode,
+    pos: Point,
+    seam_x: f64,
+    layer: usize,
+    enforce: Option<&EdgeGrid>,
+    block: Option<&EdgeGrid>,
+) {
+    if path.points.len() < 3 {
+        return;
+    }
+    if let Some(g) = enforce {
+        add_points_in(path, g);
+    }
+    let pts = &path.points;
+    let n = pts.len();
+    // Painted seams: only vertices on "seam here" paint, never on "no seam".
+    let allowed: Vec<usize> = (0..n).filter(|&j| block.map_or(true, |g| !g.contains(pts[j]))).collect();
+    let preferred: Vec<usize> = match enforce {
+        Some(g) => allowed.iter().copied().filter(|&j| g.contains(pts[j])).collect(),
+        None => Vec::new(),
+    };
+    let cand: Vec<usize> = if !preferred.is_empty() {
+        preferred
+    } else if !allowed.is_empty() {
+        allowed
+    } else {
+        (0..n).collect()
+    };
     let bb = {
         let mut b = geom::BBox::empty();
         for q in pts {
@@ -585,7 +802,9 @@ fn set_seam(path: &mut ExtrusionPath, mode: SeamMode, pos: Point, seam_x: f64, l
         if ang < 0.0 { (-ang / 1.2).min(1.0) } else { -(ang / 3.0).min(0.3) }
     };
     let best = match mode {
-        SeamMode::Nearest => (0..n)
+        SeamMode::Nearest => cand
+            .iter()
+            .copied()
             .min_by(|&a, &b| {
                 let ca = dist(pts[a], pos) * (1.0 - 0.3 * concavity(a));
                 let cb = dist(pts[b], pos) * (1.0 - 0.3 * concavity(b));
@@ -594,7 +813,8 @@ fn set_seam(path: &mut ExtrusionPath, mode: SeamMode, pos: Point, seam_x: f64, l
             .unwrap(),
         SeamMode::Aligned => {
             let span = (bb.max[0] - bb.min[0]).max(bb.max[1] - bb.min[1]).max(1.0);
-            (0..n)
+            cand.iter()
+                .copied()
                 .min_by(|&a, &b| {
                     let ca = dist(pts[a], target) - 0.25 * span * concavity(a);
                     let cb = dist(pts[b], target) - 0.25 * span * concavity(b);
@@ -605,7 +825,7 @@ fn set_seam(path: &mut ExtrusionPath, mode: SeamMode, pos: Point, seam_x: f64, l
         SeamMode::Random => {
             let mut h = (layer as u64).wrapping_mul(0x9E3779B97F4A7C15) ^ (n as u64);
             h ^= h >> 31;
-            (h % n as u64) as usize
+            cand[(h % cand.len() as u64) as usize]
         }
     };
     path.points.rotate_left(best);

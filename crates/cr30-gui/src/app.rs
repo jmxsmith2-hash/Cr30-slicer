@@ -1,14 +1,19 @@
 //! Main window: the plate of objects, settings, slicing and preview.
 
+use crate::monitor::Monitor;
 use crate::upload;
 use crate::viewer::{self, Camera, DrawParams, SharedGpu};
 use cr30_core::belt::BeltTransform;
 use cr30_core::gcode::fmt_time;
 use cr30_core::paths::Role;
-use cr30_core::pipeline::{PAINT_BLOCK, PAINT_ENFORCE, PAINT_NONE};
+use cr30_core::calibration::{self, CalibrationKind};
+use cr30_core::pipeline::{
+    BeltChange, PAINT_BLOCK, PAINT_ENFORCE, PAINT_FINE, PAINT_NONE, PAINT_NO_SEAM, PAINT_SEAM, PAINT_SEAM_MASK,
+    PAINT_SUPPORT_MASK,
+};
 use cr30_core::settings::{
-    Firmware, InfillPattern, MaterialSettings, ObjectOverrides, ProcessSettings, SeamMode, Settings, SupportStyle,
-    WallOrder, DEFAULT_START_KLIPPER, DEFAULT_START_MARLIN,
+    BrimType, Firmware, InfillPattern, MaterialSettings, ObjectOverrides, ProcessSettings, SeamMode, Settings,
+    SupportStyle, WallOrder, DEFAULT_START_KLIPPER, DEFAULT_START_MARLIN,
 };
 use cr30_core::{project, Mesh, Plate, PlateObject, SliceResult};
 use eframe::egui::{self, Color32, RichText};
@@ -32,7 +37,55 @@ enum PaintTool {
     Off,
     Enforce,
     Block,
+    Seam,
+    NoSeam,
+    Fine,
     Erase,
+}
+
+impl PaintTool {
+    fn color(self) -> Color32 {
+        let c = match self {
+            PaintTool::Enforce => ENFORCE_COL,
+            PaintTool::Block => BLOCK_COL,
+            PaintTool::Seam => SEAM_COL,
+            PaintTool::NoSeam => NO_SEAM_COL,
+            PaintTool::Fine => FINE_COL,
+            _ => [1.0, 1.0, 1.0],
+        };
+        Color32::from_rgb((c[0] * 255.0) as u8, (c[1] * 255.0) as u8, (c[2] * 255.0) as u8)
+    }
+
+    /// New paint value for a triangle that had `old`.
+    fn apply(self, old: u8) -> u8 {
+        match self {
+            PaintTool::Enforce => (old & !PAINT_SUPPORT_MASK) | PAINT_ENFORCE,
+            PaintTool::Block => (old & !PAINT_SUPPORT_MASK) | PAINT_BLOCK,
+            PaintTool::Seam => (old & !PAINT_SEAM_MASK) | PAINT_SEAM,
+            PaintTool::NoSeam => (old & !PAINT_SEAM_MASK) | PAINT_NO_SEAM,
+            PaintTool::Fine => old | PAINT_FINE,
+            PaintTool::Erase => PAINT_NONE,
+            PaintTool::Off => old,
+        }
+    }
+}
+
+/// Which cut, and where (world mm along the axis).
+#[derive(Clone, Copy)]
+struct CutState {
+    axis: usize,
+    at: f64,
+}
+
+/// Inputs of the calibration panel.
+struct CalState {
+    kind: CalibrationKind,
+    instructions: String,
+    open: bool,
+    best: f64,
+    d1: f64,
+    d2: f64,
+    measured_len: f64,
 }
 
 struct SliceJob {
@@ -123,12 +176,26 @@ pub struct App {
     mesh_dirty: bool,
     paint_tool: PaintTool,
     brush_mm: f64,
+    /// Settings that change at belt positions (calibration prints).
+    changes: Vec<BeltChange>,
+    cal: CalState,
+    cut: CutState,
+    /// Name of an opened G-code file shown in the preview.
+    opened_gcode: Option<String>,
+    monitor: Option<Monitor>,
+    monitor_open: bool,
+    monitor_webcam: bool,
+    webcam_tex: Option<egui::TextureHandle>,
+    confirm_cancel: bool,
 }
 
 const SELECTED: [f32; 3] = [0.95, 0.55, 0.2];
 const OTHER: [f32; 3] = [0.72, 0.62, 0.52];
 const ENFORCE_COL: [f32; 3] = [0.2, 0.85, 0.35];
 const BLOCK_COL: [f32; 3] = [0.9, 0.2, 0.65];
+const SEAM_COL: [f32; 3] = [0.25, 0.55, 1.0];
+const NO_SEAM_COL: [f32; 3] = [0.95, 0.85, 0.2];
+const FINE_COL: [f32; 3] = [0.3, 0.9, 0.9];
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
@@ -165,6 +232,23 @@ impl App {
             mesh_dirty: true,
             paint_tool: PaintTool::Off,
             brush_mm: 3.0,
+            changes: Vec::new(),
+            cal: CalState {
+                kind: CalibrationKind::Flow,
+                instructions: String::new(),
+                open: false,
+                best: 0.0,
+                d1: 56.57,
+                d2: 56.57,
+                measured_len: 40.0,
+            },
+            cut: CutState { axis: 2, at: 10.0 },
+            opened_gcode: None,
+            monitor: None,
+            monitor_open: false,
+            monitor_webcam: true,
+            webcam_tex: None,
+            confirm_cancel: false,
         };
         // "Open with" / command line: load the models passed as arguments.
         let args: Vec<PathBuf> = std::env::args().skip(1).map(PathBuf::from).filter(|p| p.exists()).collect();
@@ -175,7 +259,7 @@ impl App {
     }
 
     fn plate(&self) -> Plate {
-        Plate { objects: self.objects.iter().map(|o| o.plate_object()).collect() }
+        Plate { objects: self.objects.iter().map(|o| o.plate_object()).collect(), changes: self.changes.clone() }
     }
 
     fn plate_bounds(&self) -> Option<cr30_core::mesh::Aabb> {
@@ -193,14 +277,27 @@ impl App {
 
     /// Load models / projects. `replace` clears the plate first.
     fn open_files(&mut self, paths: Vec<PathBuf>, replace: bool) {
+        // A G-code file opens in the preview on its own.
+        let (gcode, paths): (Vec<PathBuf>, Vec<PathBuf>) = paths.into_iter().partition(|p| {
+            p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("gcode") || e.eq_ignore_ascii_case("gco") || e.eq_ignore_ascii_case("g"))
+        });
+        if let Some(g) = gcode.into_iter().next() {
+            self.open_gcode(g);
+        }
+        if paths.is_empty() {
+            return;
+        }
         if replace {
             self.objects.clear();
             self.selected = None;
             self.project_path = None;
             self.result = None;
+            self.opened_gcode = None;
+            self.changes.clear();
             self.view = View::Prepare;
         }
         let mut loaded = 0;
+        let mut repaired: Vec<String> = Vec::new();
         for p in paths {
             let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
             let stem = p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "Object".into());
@@ -221,12 +318,19 @@ impl App {
                                 self.project_path = Some(p.clone());
                             }
                         }
+                        if placed {
+                            self.changes = proj.plate.changes.clone();
+                        }
                         let single = proj.plate.objects.len() == 1;
                         for o in proj.plate.objects {
                             let name = if single && o.name.starts_with("Object") { stem.clone() } else { o.name };
-                            let mut ob = Obj::new(name, o.mesh);
+                            let (mut mesh, mut paint) = (o.mesh, o.paint);
+                            if let Some(msg) = repair_mesh(&mut mesh, &mut paint) {
+                                repaired.push(format!("{name}: {msg}"));
+                            }
+                            let mut ob = Obj::new(name, mesh);
                             ob.overrides = o.overrides;
-                            ob.paint = o.paint;
+                            ob.paint = paint;
                             if !placed {
                                 self.place_new(&mut ob);
                             }
@@ -238,7 +342,10 @@ impl App {
                 }
             } else {
                 match Mesh::load(&p) {
-                    Ok(m) => {
+                    Ok(mut m) => {
+                        if let Some(msg) = repair_mesh(&mut m, &mut Vec::new()) {
+                            repaired.push(format!("{stem}: {msg}"));
+                        }
                         let mut ob = Obj::new(stem, m);
                         self.place_new(&mut ob);
                         self.objects.push(ob);
@@ -253,7 +360,87 @@ impl App {
             self.after_plate_change();
             self.frame_camera();
             self.view = View::Prepare;
+            if !repaired.is_empty() {
+                self.status = format!("Repaired {}", repaired.join("; "));
+            }
         }
+    }
+
+    /// Show a G-code file in the preview (ours or another slicer's).
+    fn open_gcode(&mut self, p: PathBuf) {
+        match std::fs::read(&p) {
+            Ok(bytes) => {
+                let text = String::from_utf8_lossy(&bytes);
+                let r = cr30_core::gcode_import::import_gcode(&text, self.settings.printer.filament_diameter);
+                if r.layers.is_empty() {
+                    self.error = Some(format!("{}: no toolpaths found", p.display()));
+                    return;
+                }
+                let name = p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "file.gcode".into());
+                self.status = format!("Opened {name}: {} layers", r.layers.len());
+                self.opened_gcode = Some(name);
+                self.layer_lo = 0;
+                self.layer_hi = r.layers.len().saturating_sub(1);
+                let ribbons = self.ribbons();
+                self.gpu.lock().unwrap().pending_paths = Some((path_vertices(&r, &self.role_visible, ribbons), ribbons));
+                // Frame the toolpaths.
+                let t = BeltTransform::new(r.gantry_angle);
+                let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
+                for l in r.layers.iter().step_by((r.layers.len() / 50).max(1)) {
+                    for path in &l.paths {
+                        for q in path.points.iter().step_by(8) {
+                            let w = world_point(&r, &t, q, l.z);
+                            for k in 0..3 {
+                                lo[k] = lo[k].min(w[k] as f32);
+                                hi[k] = hi[k].max(w[k] as f32);
+                            }
+                        }
+                    }
+                }
+                if lo[0] < hi[0] {
+                    self.camera.frame(lo, hi);
+                }
+                self.result = Some(r);
+                self.result_stale = false;
+                self.view = View::Preview;
+                self.belt_dirty = true;
+            }
+            Err(e) => self.error = Some(format!("Could not open {}: {e}", p.display())),
+        }
+    }
+
+    /// Replace the plate with a calibration print.
+    fn load_calibration(&mut self, kind: CalibrationKind) {
+        let cal = calibration::build(kind, &self.settings);
+        self.objects = cal
+            .plate
+            .objects
+            .into_iter()
+            .map(|o| {
+                let mut ob = Obj::new(o.name, o.mesh);
+                ob.overrides = o.overrides;
+                ob
+            })
+            .collect();
+        self.changes = cal.plate.changes;
+        self.selected = None;
+        self.project_path = None;
+        self.result = None;
+        self.opened_gcode = None;
+        self.cal.kind = kind;
+        self.cal.instructions = cal.instructions;
+        self.cal.open = true;
+        self.cal.best = match kind {
+            CalibrationKind::Flow => self.settings.material.flow_ratio,
+            CalibrationKind::PressureAdvance => self.settings.material.pressure_advance,
+            CalibrationKind::Temperature => self.settings.material.nozzle_temp,
+            CalibrationKind::Retraction => self.settings.material.retract_length.unwrap_or(self.settings.printer.retract_length),
+            CalibrationKind::BeltAngle => 0.0,
+        };
+        self.view = View::Prepare;
+        self.after_plate_change();
+        self.frame_camera();
+        self.status = format!("Calibration: {}. Slice it, print it, then enter what you found.", kind.label());
     }
 
     /// Put a new object on the belt behind everything already there.
@@ -307,10 +494,22 @@ impl App {
             let paint = &o.paint;
             viewer::mesh_vertices(
                 &o.mesh,
-                |ti| match paint.get(ti).copied().unwrap_or(PAINT_NONE) {
-                    PAINT_ENFORCE => [ENFORCE_COL[0], ENFORCE_COL[1], ENFORCE_COL[2], 0.0],
-                    PAINT_BLOCK => [BLOCK_COL[0], BLOCK_COL[1], BLOCK_COL[2], 0.0],
-                    _ => [base[0], base[1], base[2], 1.0],
+                |ti| {
+                    let p = paint.get(ti).copied().unwrap_or(PAINT_NONE);
+                    let c = if p & PAINT_SUPPORT_MASK == PAINT_ENFORCE {
+                        ENFORCE_COL
+                    } else if p & PAINT_SUPPORT_MASK == PAINT_BLOCK {
+                        BLOCK_COL
+                    } else if p & PAINT_SEAM_MASK == PAINT_SEAM {
+                        SEAM_COL
+                    } else if p & PAINT_SEAM_MASK == PAINT_NO_SEAM {
+                        NO_SEAM_COL
+                    } else if p & PAINT_FINE != 0 {
+                        FINE_COL
+                    } else {
+                        return [base[0], base[1], base[2], 1.0];
+                    };
+                    [c[0], c[1], c[2], 0.0]
                 },
                 &mut v,
             );
@@ -363,6 +562,7 @@ impl App {
                     self.gpu.lock().unwrap().pending_paths = Some((verts, ribbons));
                     self.status = format!("{} layers ready", res.layers.len());
                     self.result = Some(res);
+                    self.opened_gcode = None;
                     self.result_stale = false;
                     self.view = View::Preview;
                     self.belt_dirty = true;
@@ -393,6 +593,9 @@ impl App {
     }
 
     fn gcode_filename(&self) -> String {
+        if let Some(n) = &self.opened_gcode {
+            return n.clone();
+        }
         format!("{}_CR30_{}.gcode", self.base_name(), self.settings.process.name.replace(' ', "_"))
     }
 
@@ -455,12 +658,10 @@ impl App {
     }
 
     fn paint_at(&mut self, obj: usize, p: [f64; 3], mut hit_tri: usize) {
-        let tag = match self.paint_tool {
-            PaintTool::Enforce => PAINT_ENFORCE,
-            PaintTool::Block => PAINT_BLOCK,
-            PaintTool::Erase => PAINT_NONE,
-            PaintTool::Off => return,
-        };
+        let tool = self.paint_tool;
+        if tool == PaintTool::Off {
+            return;
+        }
         // Big triangles would paint far beyond the brush: split them first.
         let brush = self.brush_mm;
         let longest = {
@@ -516,9 +717,12 @@ impl App {
                 [acc[0] + v[0] / 3.0, acc[1] + v[1] / 3.0, acc[2] + v[2] / 3.0]
             });
             let d2 = (c[0] - p[0]).powi(2) + (c[1] - p[1]).powi(2) + (c[2] - p[2]).powi(2);
-            if (ti == hit_tri || d2 <= r2) && o.paint[ti] != tag {
-                o.paint[ti] = tag;
-                changed = true;
+            if ti == hit_tri || d2 <= r2 {
+                let v = tool.apply(o.paint[ti]);
+                if v != o.paint[ti] {
+                    o.paint[ti] = v;
+                    changed = true;
+                }
             }
         }
         if o.paint.iter().all(|&t| t == PAINT_NONE) {
@@ -569,6 +773,272 @@ impl App {
         });
     }
 
+    fn cut_selected(&mut self, k: usize) {
+        let (axis, at) = (self.cut.axis, self.cut.at);
+        let o = &self.objects[k];
+        let (a, b) = o.mesh.cut(axis, at);
+        if a.triangles.is_empty() || b.triangles.is_empty() {
+            self.error = Some("The cut doesn't go through the object.".into());
+            return;
+        }
+        let had_paint = !o.paint.is_empty();
+        let (name, overrides) = (o.name.clone(), o.overrides.clone());
+        let mut first = Obj::new(format!("{name} A"), a);
+        first.overrides = overrides.clone();
+        let mut second = Obj::new(format!("{name} B"), b);
+        second.overrides = overrides;
+        if axis == 2 {
+            // The top part drops onto the belt: put it behind everything.
+            self.objects[k] = first;
+            self.place_new(&mut second);
+        } else {
+            second.pos[axis] += 5.0;
+            second.rebuild();
+            self.objects[k] = first;
+        }
+        self.objects.insert(k + 1, second);
+        self.selected = Some(k);
+        self.after_plate_change();
+        self.status = format!(
+            "Cut {name} in two along {}{}",
+            ["X", "Y", "Z"][axis],
+            if had_paint { " (paint was cleared)" } else { "" }
+        );
+    }
+
+    fn split_selected(&mut self, k: usize) {
+        let parts = self.objects[k].mesh.split_parts();
+        if parts.len() < 2 {
+            self.status = format!("{} is already one piece", self.objects[k].name);
+            return;
+        }
+        let (name, overrides) = (self.objects[k].name.clone(), self.objects[k].overrides.clone());
+        let n = parts.len();
+        let new: Vec<Obj> = parts
+            .into_iter()
+            .enumerate()
+            .map(|(i, m)| {
+                let mut o = Obj::new(format!("{name} part {}", i + 1), m);
+                o.overrides = overrides.clone();
+                o
+            })
+            .collect();
+        self.objects.splice(k..=k, new);
+        self.selected = Some(k);
+        self.after_plate_change();
+        self.status = format!("Split {name} into {n} parts");
+    }
+
+    /// The calibration results panel: what to look for, and calculators that
+    /// put the answer straight into the settings.
+    fn calibration_window(&mut self, ctx: &egui::Context) {
+        if !self.cal.open {
+            return;
+        }
+        let mut open = true;
+        let mut applied: Option<String> = None;
+        egui::Window::new(format!("Calibration: {}", self.cal.kind.label()))
+            .open(&mut open)
+            .default_width(420.0)
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+                    if self.cal.instructions.is_empty() {
+                        ui.label("Pick a test from the Calibrate menu.");
+                    } else {
+                        ui.label(&self.cal.instructions);
+                    }
+                });
+                ui.separator();
+                let s = &mut self.settings;
+                let cal = &mut self.cal;
+                match cal.kind {
+                    CalibrationKind::BeltAngle => {
+                        ui.label(RichText::new("Measure the printed square frame with calipers").strong());
+                        ui.horizontal(|ui| {
+                            ui.label("d1: front-bottom to back-top corner");
+                            ui.add(egui::DragValue::new(&mut cal.d1).speed(0.01).suffix(" mm"));
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("d2: back-bottom to front-top corner");
+                            ui.add(egui::DragValue::new(&mut cal.d2).speed(0.01).suffix(" mm"));
+                        });
+                        let angle = calibration::gantry_angle_from_diagonals(s.printer.gantry_angle, 40.0, 40.0, cal.d1, cal.d2);
+                        ui.label(format!("Gantry angle: {:.2}° (now {:.2}°)", angle, s.printer.gantry_angle));
+                        if ui.button("Use this angle").clicked() {
+                            s.printer.gantry_angle = (angle * 100.0).round() / 100.0;
+                            applied = Some(format!("Gantry angle set to {:.2}°", s.printer.gantry_angle));
+                        }
+                        ui.horizontal(|ui| {
+                            ui.label("L: bottom edge along the belt");
+                            ui.add(egui::DragValue::new(&mut cal.measured_len).speed(0.01).suffix(" mm"));
+                        });
+                        let scale = calibration::belt_scale_from_length(s.printer.belt_scale, 40.0, cal.measured_len);
+                        ui.label(format!("Belt scale: {:.4} (now {:.4})", scale, s.printer.belt_scale));
+                        if ui.button("Use this belt scale").clicked() {
+                            s.printer.belt_scale = (scale * 10000.0).round() / 10000.0;
+                            applied = Some(format!("Belt scale set to {:.4}", s.printer.belt_scale));
+                        }
+                    }
+                    kind => {
+                        let (label, speed, suffix) = match kind {
+                            CalibrationKind::Flow => ("Flow ratio of the best slab", 0.005, ""),
+                            CalibrationKind::PressureAdvance => ("Value of the best box", 0.001, ""),
+                            CalibrationKind::Temperature => ("Temperature of the best arch", 1.0, " °C"),
+                            _ => ("Shortest retraction with no strings", 0.05, " mm"),
+                        };
+                        ui.horizontal(|ui| {
+                            ui.label(label);
+                            ui.add(egui::DragValue::new(&mut cal.best).speed(speed).max_decimals(3).suffix(suffix));
+                        });
+                        if ui.button("Save to material profile").clicked() {
+                            let m = &mut s.material;
+                            applied = Some(match kind {
+                                CalibrationKind::Flow => {
+                                    m.flow_ratio = cal.best;
+                                    format!("Flow ratio set to {:.3}", cal.best)
+                                }
+                                CalibrationKind::PressureAdvance => {
+                                    m.pressure_advance = cal.best;
+                                    format!("Pressure advance set to {:.3}", cal.best)
+                                }
+                                CalibrationKind::Temperature => {
+                                    m.nozzle_temp = cal.best;
+                                    format!("Nozzle temperature set to {:.0} °C", cal.best)
+                                }
+                                _ => {
+                                    m.retract_length = Some(cal.best);
+                                    if m.retract_speed.is_none() {
+                                        m.retract_speed = Some(s.printer.retract_speed);
+                                    }
+                                    format!("Retraction set to {:.2} mm", cal.best)
+                                }
+                            });
+                        }
+                    }
+                }
+                ui.label(RichText::new("Load your real model afterwards: the calibration plate replaces it.").small().color(Color32::GRAY));
+            });
+        if let Some(a) = applied {
+            self.status = a;
+            self.mark_stale();
+        }
+        self.cal.open &= open;
+    }
+
+    /// Live view of the printer: state, progress, temperatures, webcam.
+    fn printer_window(&mut self, ctx: &egui::Context) {
+        if !self.monitor_open {
+            // Stop polling when the window is closed.
+            self.monitor = None;
+            return;
+        }
+        let host = self.settings.printer.moonraker_host.trim().to_string();
+        if self.monitor.as_ref().is_some_and(|m| m.host != host) {
+            self.monitor = None;
+        }
+        if self.monitor.is_none() && !host.is_empty() {
+            self.monitor = Some(Monitor::start(&host, self.monitor_webcam, ctx.clone()));
+            self.webcam_tex = None;
+        }
+        let mut open = true;
+        let mut action: Option<&'static str> = None;
+        let mut restart = false;
+        egui::Window::new("Printer").open(&mut open).default_width(380.0).show(ctx, |ui| {
+            let Some(m) = &self.monitor else {
+                ui.label("Enter your Sonic Pad's IP address under Settings > Sonic Pad connection.");
+                return;
+            };
+            let mut g = m.shared.lock().unwrap();
+            if let Some(e) = &g.error {
+                ui.colored_label(Color32::from_rgb(255, 120, 90), format!("No connection: {e}"));
+            }
+            if let Some(st) = g.status.clone() {
+                let state_col = match st.state.as_str() {
+                    "printing" => Color32::from_rgb(90, 220, 110),
+                    "paused" => Color32::from_rgb(255, 200, 80),
+                    "error" | "cancelled" => Color32::from_rgb(255, 90, 90),
+                    _ => Color32::GRAY,
+                };
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(st.state.to_uppercase()).strong().color(state_col));
+                    if !st.filename.is_empty() {
+                        ui.label(&st.filename);
+                    }
+                });
+                if st.state == "printing" || st.state == "paused" {
+                    let remaining = if st.progress > 0.01 { st.print_duration * (1.0 - st.progress) / st.progress } else { 0.0 };
+                    ui.add(egui::ProgressBar::new(st.progress as f32).text(format!(
+                        "{:.1}% · {} printed{}",
+                        st.progress * 100.0,
+                        fmt_time(st.print_duration),
+                        if remaining > 0.0 { format!(" · ~{} left", fmt_time(remaining)) } else { String::new() }
+                    )));
+                }
+                ui.label(format!("Hotend {:.0} / {:.0} °C    Belt {:.0} / {:.0} °C", st.hotend.0, st.hotend.1, st.bed.0, st.bed.1));
+                if !st.message.is_empty() {
+                    ui.label(RichText::new(&st.message).small());
+                }
+                ui.horizontal(|ui| {
+                    if ui.add_enabled(st.state == "printing", egui::Button::new("Pause")).clicked() {
+                        action = Some("pause");
+                    }
+                    if ui.add_enabled(st.state == "paused", egui::Button::new("Resume")).clicked() {
+                        action = Some("resume");
+                    }
+                    let can_cancel = st.state == "printing" || st.state == "paused";
+                    if !self.confirm_cancel {
+                        if ui.add_enabled(can_cancel, egui::Button::new("Cancel print")).clicked() {
+                            self.confirm_cancel = true;
+                        }
+                    } else {
+                        ui.label("Cancel the print?");
+                        if ui.button(RichText::new("Yes, cancel").color(Color32::from_rgb(255, 90, 90))).clicked() {
+                            action = Some("cancel");
+                            self.confirm_cancel = false;
+                        }
+                        if ui.button("No").clicked() {
+                            self.confirm_cancel = false;
+                        }
+                    }
+                });
+            } else if g.error.is_none() {
+                ui.label(format!("Connecting to {host}…"));
+            }
+            if let Some(r) = &g.action_result {
+                ui.label(RichText::new(r).small());
+            }
+            ui.separator();
+            if ui.checkbox(&mut self.monitor_webcam, "Webcam").changed() {
+                restart = true;
+            }
+            if self.monitor_webcam {
+                if let Some((w, h, rgba)) = g.snapshot.as_ref().filter(|_| g.snapshot_new) {
+                    let img = egui::ColorImage::from_rgba_unmultiplied([*w, *h], rgba);
+                    match &mut self.webcam_tex {
+                        Some(t) => t.set(img, egui::TextureOptions::LINEAR),
+                        None => self.webcam_tex = Some(ui.ctx().load_texture("webcam", img, egui::TextureOptions::LINEAR)),
+                    }
+                    g.snapshot_new = false;
+                }
+                if let Some(t) = &self.webcam_tex {
+                    let size = t.resolution_vec2();
+                    let w = ui.available_width().min(size.x.max(1.0));
+                    ui.image((t.id(), egui::vec2(w, w * size.y / size.x.max(1.0))));
+                } else if let Some(e) = &g.webcam_error {
+                    ui.label(RichText::new(format!("Webcam: {e}")).small().color(Color32::GRAY));
+                }
+            }
+        });
+        if let (Some(a), Some(m)) = (action, &self.monitor) {
+            m.action(a);
+        }
+        if restart {
+            self.monitor = None;
+            self.webcam_tex = None;
+        }
+        self.monitor_open &= open;
+    }
+
     // ------------------------------------------------------------------ UI
 
     fn top_bar(&mut self, ui: &mut egui::Ui) {
@@ -576,8 +1046,11 @@ impl App {
             ui.heading(RichText::new("CR30 Slicer").strong().color(Color32::from_rgb(255, 160, 60)));
             ui.separator();
             let filter = ["stl", "STL", "3mf", "3MF"];
-            if ui.button("Open...").on_hover_text("Open models or a 3MF project (replaces the plate)").clicked() {
-                if let Some(p) = rfd::FileDialog::new().add_filter("3D model / project", &filter).pick_files() {
+            if ui.button("Open...").on_hover_text("Open models, a 3MF project (replaces the plate) or a G-code file to preview").clicked() {
+                if let Some(p) = rfd::FileDialog::new()
+                    .add_filter("3D model / project / G-code", &["stl", "STL", "3mf", "3MF", "gcode", "GCODE", "gco"])
+                    .pick_files()
+                {
                     self.open_files(p, true);
                 }
             }
@@ -588,6 +1061,27 @@ impl App {
             }
             if ui.add_enabled(!self.objects.is_empty(), egui::Button::new("Save project...")).clicked() {
                 self.save_project();
+            }
+            let mut cal_pick = None;
+            ui.menu_button("Calibrate", |ui| {
+                ui.label(RichText::new("Replaces the plate with a test print").small().color(Color32::GRAY));
+                for k in CalibrationKind::all() {
+                    if ui.button(k.label()).clicked() {
+                        cal_pick = Some(k);
+                        ui.close();
+                    }
+                }
+                ui.separator();
+                if ui.button("Show results panel").clicked() {
+                    self.cal.open = true;
+                    ui.close();
+                }
+            });
+            if let Some(k) = cal_pick {
+                self.load_calibration(k);
+            }
+            if ui.selectable_label(self.monitor_open, "Printer").on_hover_text("Watch the print on the Sonic Pad").clicked() {
+                self.monitor_open = !self.monitor_open;
             }
             ui.separator();
             ui.selectable_value(&mut self.view, View::Prepare, "Prepare");
@@ -718,6 +1212,12 @@ impl App {
                 c |= ov_bool(ui, "Supports", &mut ov.support_enabled, p.support_enabled);
                 c |= ov_combo(ui, "Seam", &mut ov.seam, p.seam, SEAM_OPTS);
                 c |= ov_bool(ui, "Ironing", &mut ov.ironing, p.ironing);
+                c |= ov_bool(ui, "Fuzzy skin", &mut ov.fuzzy_skin, p.fuzzy_skin);
+                c |= ov_bool(ui, "Scarf seam", &mut ov.scarf_seam, p.scarf_seam);
+                let flow = self.settings.material.flow_ratio;
+                c |= ov_row(ui, "Flow ratio", &mut ov.flow_ratio, flow, |ui, x| {
+                    ui.add(egui::DragValue::new(x).range(0.5..=1.5).speed(0.005).max_decimals(3)).changed()
+                });
                 ui.label(RichText::new("Ticked settings replace the profile for this object only.").small().color(Color32::GRAY));
                 if c {
                     paint_changed = true;
@@ -732,11 +1232,18 @@ impl App {
         }
 
         ui.separator();
-        ui.label(RichText::new("Support painting").strong());
+        ui.label(RichText::new("Painting").strong());
         ui.horizontal_wrapped(|ui| {
             ui.selectable_value(&mut self.paint_tool, PaintTool::Off, "Off");
-            ui.selectable_value(&mut self.paint_tool, PaintTool::Enforce, RichText::new("Enforce").color(Color32::from_rgb(60, 220, 100)));
-            ui.selectable_value(&mut self.paint_tool, PaintTool::Block, RichText::new("Block").color(Color32::from_rgb(235, 70, 170)));
+            for (t, name, tip) in [
+                (PaintTool::Enforce, "Support", "Always support here"),
+                (PaintTool::Block, "No support", "Never support here"),
+                (PaintTool::Seam, "Seam here", "Put the seam in this area"),
+                (PaintTool::NoSeam, "No seam", "Keep the seam out of this area"),
+                (PaintTool::Fine, "Fine layers", "Print these heights with thin layers"),
+            ] {
+                ui.selectable_value(&mut self.paint_tool, t, RichText::new(name).color(t.color())).on_hover_text(tip);
+            }
             ui.selectable_value(&mut self.paint_tool, PaintTool::Erase, "Erase");
         });
         if self.paint_tool != PaintTool::Off {
@@ -747,7 +1254,7 @@ impl App {
             }
         }
         ui.horizontal(|ui| {
-            if ui.add_enabled(!self.objects[k].paint.is_empty(), egui::Button::new("Clear paint")).clicked() {
+            if ui.add_enabled(!self.objects[k].paint.is_empty(), egui::Button::new("Clear all paint")).clicked() {
                 self.objects[k].paint.clear();
                 self.mesh_dirty = true;
                 self.mark_stale();
@@ -756,17 +1263,20 @@ impl App {
                 let thr = (90.0 - self.settings.process.support_angle).to_radians().sin();
                 let o = &mut self.objects[k];
                 let m = &o.mesh;
+                let old = std::mem::take(&mut o.paint);
                 o.paint = m
                     .triangles
                     .iter()
-                    .map(|t| {
+                    .enumerate()
+                    .map(|(ti, t)| {
+                        let keep = old.get(ti).copied().unwrap_or(PAINT_NONE) & !PAINT_SUPPORT_MASK;
                         let (a, b, c) = (m.vertices[t[0] as usize], m.vertices[t[1] as usize], m.vertices[t[2] as usize]);
                         let u = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
                         let v = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
                         let n = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
                         let l = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt().max(1e-12);
                         let on_belt = a[2].max(b[2]).max(c[2]) < 0.01;
-                        if n[2] / l < -thr && !on_belt { PAINT_ENFORCE } else { PAINT_NONE }
+                        if n[2] / l < -thr && !on_belt { keep | PAINT_ENFORCE } else { old.get(ti).copied().unwrap_or(PAINT_NONE) }
                     })
                     .collect();
                 self.mesh_dirty = true;
@@ -774,10 +1284,65 @@ impl App {
             }
         });
         ui.label(
-            RichText::new("Enforced areas always get support, even with supports off. Blocked areas never do.")
-                .small()
-                .color(Color32::GRAY),
+            RichText::new(format!(
+                "Support paint works even with supports off. Seam paint moves the seam on walls next to it. Fine layers print the painted heights at {:.2} mm.",
+                self.settings.process.painted_layer_height
+            ))
+            .small()
+            .color(Color32::GRAY),
         );
+
+        // Cut, split, repair.
+        ui.separator();
+        ui.label(RichText::new("Cut & repair").strong());
+        let mut cut_now = false;
+        let mut split_now = false;
+        let mut repair_now = false;
+        {
+            let b = self.objects[k].mesh.bounds();
+            let cut = &mut self.cut;
+            ui.horizontal(|ui| {
+                ui.label("Cut along");
+                for (a, name) in [(0usize, "X"), (1, "Y"), (2, "Z")] {
+                    if ui.selectable_label(cut.axis == a, name).clicked() {
+                        cut.axis = a;
+                        cut.at = (b.min[a] + b.max[a]) * 0.5;
+                    }
+                }
+            });
+            let (lo, hi) = (b.min[cut.axis], b.max[cut.axis]);
+            if cut.at <= lo || cut.at >= hi {
+                cut.at = (lo + hi) * 0.5;
+            }
+            ui.horizontal(|ui| {
+                ui.label("at");
+                ui.add(egui::Slider::new(&mut cut.at, lo..=hi).suffix(" mm"));
+            });
+            ui.horizontal(|ui| {
+                cut_now = ui.button("Cut").on_hover_text("Split the object in two with a flat cap on each part").clicked();
+                split_now = ui.button("Split to parts").on_hover_text("Separate pieces that don't touch into their own objects").clicked();
+                repair_now = ui.button("Repair").on_hover_text("Fix flipped faces, holes and duplicate triangles").clicked();
+            });
+        }
+        if cut_now {
+            self.cut_selected(k);
+        } else if split_now {
+            self.split_selected(k);
+        } else if repair_now {
+            let o = &mut self.objects[k];
+            let mut m = o.base.clone();
+            let mut paint = o.paint.clone();
+            match repair_mesh(&mut m, &mut paint) {
+                Some(msg) => {
+                    o.base = m;
+                    o.paint = paint;
+                    o.rebuild();
+                    self.status = format!("{}: {msg}", o.name);
+                    self.after_plate_change();
+                }
+                None => self.status = format!("{}: nothing to repair", o.name),
+            }
+        }
 
         ui.separator();
         ui.label(RichText::new("Belt production").strong());
@@ -891,7 +1456,44 @@ impl App {
                 num(ui, "Outer wall width", &mut s.process.outer_wall_width, 0.2..=1.0, 0.01, "mm");
                 num(ui, "First layer width", &mut s.process.first_layer_width, 0.2..=1.0, 0.01, "mm");
                 combo(ui, "Seam", &mut s.process.seam, SEAM_OPTS);
+                ui.checkbox(&mut s.process.scarf_seam, "Scarf seam")
+                    .on_hover_text("The outer wall starts low and thin and ramps up, and its end tapers over the start, so the seam almost disappears");
+                if s.process.scarf_seam {
+                    num(ui, "  Scarf length", &mut s.process.scarf_length, 1.0..=50.0, 0.5, "mm");
+                    let mut sh = s.process.scarf_start_height * 100.0;
+                    if num(ui, "  Start height", &mut sh, 0.0..=90.0, 1.0, "% of layer") {
+                        s.process.scarf_start_height = sh / 100.0;
+                    }
+                    int(ui, "  Steps", &mut s.process.scarf_steps, 2..=50);
+                }
                 ui.checkbox(&mut s.process.ironing, "Ironing (smooth top surfaces)");
+                num(ui, "Painted fine layers", &mut s.process.painted_layer_height, 0.04..=0.3, 0.01, "mm");
+            });
+            section(ui, "Surface", false, |ui| {
+                ui.checkbox(&mut s.process.fuzzy_skin, "Fuzzy skin")
+                    .on_hover_text("Jitters the outer wall for a textured, grippy finish that hides layer lines");
+                if s.process.fuzzy_skin {
+                    num(ui, "  Thickness", &mut s.process.fuzzy_thickness, 0.05..=1.5, 0.01, "mm");
+                    num(ui, "  Point distance", &mut s.process.fuzzy_point_distance, 0.1..=5.0, 0.05, "mm");
+                }
+                ui.label(RichText::new("Turn it on for one object only under Plate > Settings for this object.").small().color(Color32::GRAY));
+            });
+            section(ui, "Belt grip", false, |ui| {
+                let p = &mut s.process;
+                combo(ui, "Brim", &mut p.brim_type, &[(BrimType::None, "None"), (BrimType::Outer, "Brim around the belt edge"), (BrimType::MouseEars, "Mouse ears at corners")]);
+                match p.brim_type {
+                    BrimType::Outer => {
+                        num(ui, "  Width", &mut p.brim_width, 1.0..=30.0, 0.5, "mm");
+                    }
+                    BrimType::MouseEars => {
+                        num(ui, "  Ear diameter", &mut p.ear_diameter, 3.0..=40.0, 0.5, "mm");
+                    }
+                    BrimType::None => {}
+                }
+                if p.brim_type != BrimType::None {
+                    num(ui, "  Gap to part", &mut p.brim_gap, 0.0..=1.0, 0.05, "mm");
+                }
+                ui.label(RichText::new("Helps parts with a small or narrow belt contact stay down. The slicer warns when a part's contact looks too small.").small().color(Color32::GRAY));
             });
             section(ui, "Walls & shells", true, |ui| {
                 int(ui, "Wall loops", &mut s.process.wall_count, 1..=20);
@@ -920,6 +1522,10 @@ impl App {
                     s.process.infill_density = pct / 100.0;
                 }
                 combo(ui, "Pattern", &mut s.process.infill_pattern, INFILL_OPTS);
+                if s.process.infill_pattern == InfillPattern::Lightning {
+                    num(ui, "  Branch angle", &mut s.process.lightning_angle, 10.0..=80.0, 1.0, "°");
+                    ui.label(RichText::new("Lightning only holds up top surfaces: use it for looks, not strength.").small().color(Color32::GRAY));
+                }
                 let mut ov = s.process.infill_wall_overlap * 100.0;
                 if num(ui, "Wall overlap", &mut ov, 0.0..=50.0, 1.0, "%") {
                     s.process.infill_wall_overlap = ov / 100.0;
@@ -932,8 +1538,19 @@ impl App {
                 if num(ui, "Bridge flow", &mut bf, 50.0..=150.0, 1.0, "%") {
                     s.process.bridge_flow = bf / 100.0;
                 }
-                num(ui, "Bridge / overhang fan", &mut s.material.bridge_fan, 0.0..=100.0, 1.0, "%");
                 num(ui, "Overhang wall speed", &mut s.process.overhang_speed, 5.0..=200.0, 1.0, "mm/s");
+            });
+            section(ui, "Cooling", false, |ui| {
+                let m = &mut s.material;
+                num(ui, "Fan min", &mut m.fan_min, 0.0..=100.0, 1.0, "%");
+                num(ui, "Fan max", &mut m.fan_max, 0.0..=100.0, 1.0, "%");
+                num(ui, "Full fan below layer time", &mut m.full_fan_layer_time, 0.0..=120.0, 1.0, "s");
+                num(ui, "Slow down below layer time", &mut m.min_layer_time, 0.0..=60.0, 0.5, "s");
+                num(ui, "Overhang walls fan", &mut m.overhang_fan, 0.0..=100.0, 1.0, "%");
+                num(ui, "Bridges fan", &mut m.bridge_fan, 0.0..=100.0, 1.0, "%");
+                num(ui, "Support interface fan", &mut m.support_interface_fan, 0.0..=100.0, 1.0, "%");
+                int(ui, "Fan off for first layers", &mut m.fan_off_first_layers, 0..=20);
+                ui.label(RichText::new("Fan runs at min on slow layers and ramps to max as layers get quicker than the 'full fan' time.").small().color(Color32::GRAY));
             });
             section(ui, "Speed", false, |ui| {
                 let p = &mut s.process;
@@ -994,10 +1611,6 @@ impl App {
                 num(ui, "Max volumetric flow", &mut m.max_volumetric_flow, 1.0..=60.0, 0.5, "mm³/s");
                 num(ui, "Flow ratio", &mut m.flow_ratio, 0.5..=1.5, 0.005, "");
                 num(ui, "Pressure advance", &mut m.pressure_advance, 0.0..=1.0, 0.001, "");
-                num(ui, "Fan min", &mut m.fan_min, 0.0..=100.0, 1.0, "%");
-                num(ui, "Fan max", &mut m.fan_max, 0.0..=100.0, 1.0, "%");
-                int(ui, "Fan off for first layers", &mut m.fan_off_first_layers, 0..=20);
-                num(ui, "Min layer time", &mut m.min_layer_time, 0.0..=60.0, 0.5, "s");
                 num(ui, "Density", &mut m.density, 0.5..=3.0, 0.01, "g/cm³");
                 num(ui, "Cost", &mut m.cost_per_kg, 0.0..=200.0, 0.5, "/kg");
                 let mut own = m.retract_length.is_some();
@@ -1113,7 +1726,11 @@ impl App {
                 ui.separator();
                 ui.label(format!("{} layers · belt {:.0} mm", st.layers, st.belt_length_mm));
                 ui.separator();
-                ui.label(format!("sliced in {} ms", r.slice_ms));
+                if let Some(n) = &self.opened_gcode {
+                    ui.label(format!("opened {n}"));
+                } else {
+                    ui.label(format!("sliced in {} ms", r.slice_ms));
+                }
                 if self.result_stale {
                     ui.colored_label(Color32::from_rgb(255, 200, 80), "settings changed: slice again");
                 }
@@ -1231,7 +1848,11 @@ impl App {
             show_mesh: !preview || self.show_mesh_in_preview,
             mesh_alpha: if preview { 0.25 } else { 1.0 },
             show_paths: preview,
-            layer_normal: [0.0, t.sin as f32, t.cos as f32],
+            layer_normal: if self.result.as_ref().is_some_and(|r| r.planar) && preview {
+                [0.0, 0.0, 1.0]
+            } else {
+                [0.0, t.sin as f32, t.cos as f32]
+            },
         };
         let gpu = self.gpu.clone();
         let cb = egui_glow::CallbackFn::new(move |_info, painter| {
@@ -1242,11 +1863,7 @@ impl App {
             ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, format!("OpenGL error: {e}"), egui::FontId::proportional(14.0), Color32::RED);
         }
         if let Some((pos, r)) = brush {
-            let col = match self.paint_tool {
-                PaintTool::Enforce => Color32::from_rgb(60, 220, 100),
-                PaintTool::Block => Color32::from_rgb(235, 70, 170),
-                _ => Color32::WHITE,
-            };
+            let col = self.paint_tool.color();
             ui.painter().circle_stroke(pos, r, egui::Stroke::new(1.5, col));
         }
 
@@ -1297,7 +1914,7 @@ impl App {
             }
         } else if self.objects.is_empty() {
             overlay.centered_and_justified(|ui| {
-                ui.label(RichText::new("Drop STL or 3MF files here").size(22.0).color(Color32::GRAY));
+                ui.label(RichText::new("Drop STL, 3MF or G-code files here").size(22.0).color(Color32::GRAY));
             });
         }
         let help = if painting {
@@ -1336,6 +1953,9 @@ impl eframe::App for App {
         egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
             self.viewport(ui);
         });
+        let ctx = ui.ctx().clone();
+        self.calibration_window(&ctx);
+        self.printer_window(&ctx);
         if self.job.is_some() {
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
         }
@@ -1371,7 +1991,6 @@ fn path_vertices(r: &SliceResult, visible: &[(Role, bool)], ribbons: bool) -> Ve
     let show = |role: Role| visible.iter().find(|(r2, _)| *r2 == role).map(|v| v.1).unwrap_or(true);
     let mut v = Vec::new();
     for l in &r.layers {
-        let z = l.z + r.z_origin;
         let li = l.index as f32;
         for p in &l.paths {
             if !show(p.role) || p.points.len() < 2 {
@@ -1379,7 +1998,7 @@ fn path_vertices(r: &SliceResult, visible: &[(Role, bool)], ribbons: bool) -> Ve
             }
             let c = p.role.color();
             let col = [c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0];
-            let w: Vec<[f64; 3]> = p.points.iter().map(|q| t.machine_to_world([q[0], q[1], z])).collect();
+            let w: Vec<[f64; 3]> = p.points.iter().map(|q| world_point(r, &t, q, l.z)).collect();
             let n = w.len();
             let segs = if p.closed { n } else { n - 1 };
             for j in 0..segs {
@@ -1409,7 +2028,34 @@ const INFILL_OPTS: &[(InfillPattern, &str)] = &[
     (InfillPattern::Grid, "Grid"),
     (InfillPattern::Rectilinear, "Rectilinear"),
     (InfillPattern::Honeycomb, "Honeycomb"),
+    (InfillPattern::Cubic, "Cubic"),
+    (InfillPattern::AdaptiveCubic, "Adaptive cubic (less plastic)"),
+    (InfillPattern::Lightning, "Lightning (fastest, tops only)"),
 ];
+
+/// World position of a toolpath point of layer `z` (relative).
+fn world_point(r: &SliceResult, t: &BeltTransform, q: &[f64; 2], z: f64) -> [f64; 3] {
+    if r.planar {
+        [q[0], q[1], z]
+    } else {
+        t.machine_to_world([q[0], q[1], z + r.z_origin])
+    }
+}
+
+/// Repair a mesh in place; paint stays lined up where it can. Returns what
+/// was fixed, or None if the mesh was already fine.
+fn repair_mesh(m: &mut Mesh, paint: &mut Vec<u8>) -> Option<String> {
+    let rep = m.repair();
+    if rep.nothing_fixed() {
+        return None;
+    }
+    if rep.degenerate + rep.duplicates == 0 && !paint.is_empty() {
+        paint.resize(m.triangles.len(), PAINT_NONE);
+    } else {
+        paint.clear();
+    }
+    Some(rep.summary())
+}
 
 const SEAM_OPTS: &[(SeamMode, &str)] = &[
     (SeamMode::Aligned, "Aligned (hidden corners)"),

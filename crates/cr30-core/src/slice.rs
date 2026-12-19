@@ -75,7 +75,10 @@ pub fn plan_adaptive(
     cusp: f64,
     lead_h: f64,
     lead: usize,
+    fine: &[(f64, f64)],
+    fine_h: f64,
 ) -> Vec<LayerPlan> {
+    let min_h = if fine.is_empty() { min_h } else { min_h.min(fine_h) };
     let min_h = min_h.max(0.02);
     let max_h = max_h.max(min_h);
     let z_min = meshes.iter().map(|(_, m)| m.z_min).fold(f64::MAX, f64::min);
@@ -123,6 +126,17 @@ pub fn plan_adaptive(
                     *slot = h;
                 }
             }
+        }
+    }
+    // Painted "fine layers": belt ranges where the layer height is capped.
+    for &(lo, hi) in fine {
+        let b0 = ((lo - z_min) / BIN).floor().max(0.0) as usize;
+        let b1 = (((hi - z_min) / BIN).ceil().max(0.0) as usize).min(nb - 1);
+        if b0 > b1 || b0 >= nb {
+            continue;
+        }
+        for slot in &mut allow[b0..=b1] {
+            *slot = slot.min(fine_h.max(min_h));
         }
     }
     let min_over = |z0: f64, z1: f64| -> f64 {
@@ -173,6 +187,31 @@ pub fn plan_adaptive(
         p.step = t.belt_step(p.height);
         p.lo = z;
         z += p.step;
+    }
+    out
+}
+
+/// Belt ranges (machine Z) covered by triangles carrying paint `tag`.
+pub fn painted_ranges(m: &MachineMesh, paint: &[u8], tag: u8) -> Vec<(f64, f64)> {
+    let mask = crate::pipeline::paint_mask(tag);
+    let mut r: Vec<(f64, f64)> = m
+        .triangles
+        .iter()
+        .enumerate()
+        .filter(|(ti, _)| paint.get(*ti).map(|p| p & mask) == Some(tag))
+        .map(|(_, t)| {
+            let zs = [m.vertices[t[0] as usize][2], m.vertices[t[1] as usize][2], m.vertices[t[2] as usize][2]];
+            (zs[0].min(zs[1]).min(zs[2]), zs[0].max(zs[1]).max(zs[2]))
+        })
+        .collect();
+    r.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+    // merge overlapping ranges
+    let mut out: Vec<(f64, f64)> = Vec::new();
+    for (lo, hi) in r {
+        match out.last_mut() {
+            Some(last) if lo <= last.1 + 0.05 => last.1 = last.1.max(hi),
+            _ => out.push((lo, hi)),
+        }
     }
     out
 }
@@ -237,7 +276,8 @@ pub fn paint_regions(m: &MachineMesh, paint: &[u8], tag: u8, plan: &[LayerPlan],
     let los: Vec<f64> = plan.iter().map(|p| p.lo).collect();
     let mut any = false;
     for (ti, t) in m.triangles.iter().enumerate() {
-        if paint.get(ti).copied() != Some(tag) {
+        let mask = crate::pipeline::paint_mask(tag);
+        if paint.get(ti).map(|p| p & mask) != Some(tag) {
             continue;
         }
         any = true;

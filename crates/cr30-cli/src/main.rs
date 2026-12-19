@@ -30,6 +30,15 @@ OPTIONS:
   --copies <n>             Print n copies one after another down the belt
   --rotate <axis>:<deg>    Rotate the model, e.g. x:90 (repeatable)
   --scale <factor>         Uniform scale
+  --infill-pattern <name>  rectilinear | grid | gyroid | honeycomb | cubic |
+                           adaptive-cubic | lightning
+  --brim <type>            outer | ears (mouse ears at the corners) | none
+  --scarf                  Scarf seams (seam tapers in, nearly invisible)
+  --fuzzy                  Fuzzy skin on outer walls
+  --calibrate <test>       Slice a calibration print instead of a model:
+                           flow | pa | temp | retraction | belt
+  --no-repair              Don't repair the meshes on load
+  --inspect <file.gcode>   Read a G-code file and print its stats
   --marlin                 Stock Marlin G-code instead of Klipper
   --dump-config            Print the default settings TOML and exit
   -h, --help               This help
@@ -54,6 +63,8 @@ fn run() -> Result<(), String> {
     let mut output: Option<PathBuf> = None;
     let mut rotations: Vec<(usize, f64)> = Vec::new();
     let mut scale: f64 = 1.0;
+    let mut calibrate: Option<cr30_core::calibration::CalibrationKind> = None;
+    let mut repair = true;
     let mut i = 0;
     let next = |i: &mut usize| -> Result<String, String> {
         *i += 1;
@@ -110,6 +121,53 @@ fn run() -> Result<(), String> {
                 };
                 rotations.push((axis, parse(deg)?));
             }
+            "--infill-pattern" => {
+                use cr30_core::settings::InfillPattern as P;
+                let v = next(&mut i)?.to_ascii_lowercase().replace(['_', ' '], "-");
+                settings.process.infill_pattern = P::all()
+                    .into_iter()
+                    .find(|p| p.label().to_ascii_lowercase().replace(' ', "-") == v)
+                    .ok_or_else(|| format!("unknown infill pattern {v}"))?;
+            }
+            "--brim" => {
+                use cr30_core::settings::BrimType;
+                settings.process.brim_type = match next(&mut i)?.to_ascii_lowercase().as_str() {
+                    "outer" | "brim" => BrimType::Outer,
+                    "ears" | "mouse-ears" => BrimType::MouseEars,
+                    "none" | "off" => BrimType::None,
+                    other => return Err(format!("unknown brim type {other}")),
+                }
+            }
+            "--scarf" => settings.process.scarf_seam = true,
+            "--fuzzy" => settings.process.fuzzy_skin = true,
+            "--calibrate" => {
+                let v = next(&mut i)?;
+                calibrate = Some(
+                    cr30_core::calibration::CalibrationKind::from_name(&v)
+                        .ok_or_else(|| format!("unknown calibration {v}: use flow, pa, temp, retraction or belt"))?,
+                );
+            }
+            "--no-repair" => repair = false,
+            "--inspect" => {
+                let p = next(&mut i)?;
+                let t = std::fs::read_to_string(&p).map_err(|e| format!("{p}: {e}"))?;
+                let r = cr30_core::gcode_import::import_gcode(&t, settings.printer.filament_diameter);
+                for w in &r.warnings {
+                    eprintln!("warning: {w}");
+                }
+                let st = &r.stats;
+                println!("{}: {} layers ({})", p, st.layers, if r.planar { "flat bed" } else { "belt" });
+                println!(
+                    "moves-only time ~{} (no acceleration), filament {:.2} m / {:.1} g",
+                    fmt_time(st.time_s),
+                    st.filament_mm / 1000.0,
+                    st.filament_g
+                );
+                if st.belt_length_mm > 0.0 {
+                    println!("belt travel {:.0} mm", st.belt_length_mm);
+                }
+                return Ok(());
+            }
             "--marlin" => {
                 settings.printer.firmware = cr30_core::settings::Firmware::Marlin;
                 settings.printer.start_gcode = cr30_core::settings::DEFAULT_START_MARLIN.into();
@@ -122,6 +180,19 @@ fn run() -> Result<(), String> {
             other => inputs.push(other.into()),
         }
         i += 1;
+    }
+    if let Some(kind) = calibrate {
+        let cal = cr30_core::calibration::build(kind, &settings);
+        eprintln!("{}\n", cal.instructions);
+        let res = cr30_core::slice_plate(&cal.plate, &settings, &|_, _| {})?;
+        for w in &res.warnings {
+            eprintln!("warning: {w}");
+        }
+        let name = kind.label().to_ascii_lowercase().replace([' ', '&'], "-").replace("--", "-");
+        let out = output.unwrap_or_else(|| PathBuf::from(format!("calibration-{name}.gcode")));
+        std::fs::write(&out, &res.gcode).map_err(|e| format!("{}: {e}", out.display()))?;
+        eprintln!("print time ~{}, wrote {}", fmt_time(res.stats.time_s), out.display());
+        return Ok(());
     }
     if inputs.is_empty() {
         return Err("no input model given".into());
@@ -148,6 +219,21 @@ fn run() -> Result<(), String> {
             let name = input.file_stem().and_then(|s| s.to_str()).unwrap_or("Object").to_string();
             plate.objects.push(PlateObject::new(name, mesh));
             placed = false;
+        }
+    }
+    if repair {
+        for o in &mut plate.objects {
+            let rep = o.mesh.repair();
+            if !rep.nothing_fixed() {
+                eprintln!("{}: repaired: {}", o.name, rep.summary());
+                // Paint is per triangle: it only still lines up if no
+                // triangles were taken out (filled holes are added at the end).
+                if rep.degenerate + rep.duplicates == 0 && !o.paint.is_empty() {
+                    o.paint.resize(o.mesh.triangles.len(), 0);
+                } else {
+                    o.paint.clear();
+                }
+            }
         }
     }
     let transformed = (scale - 1.0).abs() > 1e-9 || !rotations.is_empty();

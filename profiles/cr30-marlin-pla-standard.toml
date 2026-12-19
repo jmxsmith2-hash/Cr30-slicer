@@ -66,6 +66,9 @@ fan_off_first_layers = 1
 min_layer_time = 6.0
 min_print_speed = 15.0
 bridge_fan = 100.0
+overhang_fan = 100.0
+support_interface_fan = 100.0
+full_fan_layer_time = 30.0
 
 [process]
 name = "0.20mm Standard"
@@ -130,3 +133,16 @@ copy_gap = 10.0
 ironing = false
 ironing_flow = 0.12
 ironing_speed = 40.0
+scarf_seam = false
+scarf_length = 10.0
+scarf_start_height = 0.0
+scarf_steps = 10
+fuzzy_skin = false
+fuzzy_thickness = 0.3
+fuzzy_point_distance = 0.8
+brim_type = "None"
+brim_width = 5.0
+ear_diameter = 10.0
+brim_gap = 0.1
+painted_layer_height = 0.08
+lightning_angle = 40.0

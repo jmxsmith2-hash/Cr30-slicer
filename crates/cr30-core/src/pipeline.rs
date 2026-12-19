@@ -7,7 +7,11 @@ use crate::layers::{build_layer, LayerCtx, ObjectLayers};
 use crate::mesh::Mesh;
 use crate::paths::LayerPaths;
 use crate::settings::{ObjectOverrides, Settings};
-use crate::slice::{paint_regions, plan_adaptive, plan_uniform, slice_plan, LayerPlan, LayerSlice, MachineMesh};
+use crate::paths::ExtrusionPath;
+use crate::settings::BrimType;
+use crate::slice::{
+    paint_regions, painted_ranges, plan_adaptive, plan_uniform, slice_plan, LayerPlan, LayerSlice, MachineMesh,
+};
 use crate::support::{self, SupportLayer};
 use rayon::prelude::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -24,14 +28,46 @@ pub struct SliceResult {
     pub z_origin: f64,
     /// Gantry angle used, degrees.
     pub gantry_angle: f64,
+    /// A flat-bed file opened for viewing (not a belt print): layer points
+    /// are plain X/Y and `z` is height above the bed.
+    pub planar: bool,
 }
 
 pub type Progress<'a> = &'a (dyn Fn(f32, &str) + Sync);
 
-/// Paint tags for support painting, one per triangle.
+/// Paint, one byte per triangle. The low two bits are support paint
+/// (enforce / block), the next two seam paint, then fine layers.
 pub const PAINT_NONE: u8 = 0;
 pub const PAINT_ENFORCE: u8 = 1;
 pub const PAINT_BLOCK: u8 = 2;
+pub const PAINT_SUPPORT_MASK: u8 = 3;
+pub const PAINT_SEAM: u8 = 4;
+pub const PAINT_NO_SEAM: u8 = 8;
+pub const PAINT_SEAM_MASK: u8 = 12;
+pub const PAINT_FINE: u8 = 16;
+
+/// The paint group (mask) a paint value belongs to.
+pub fn paint_mask(tag: u8) -> u8 {
+    match tag {
+        PAINT_ENFORCE | PAINT_BLOCK => PAINT_SUPPORT_MASK,
+        PAINT_SEAM | PAINT_NO_SEAM => PAINT_SEAM_MASK,
+        _ => tag,
+    }
+}
+
+/// A change that takes effect from a belt position on (calibration prints).
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct BeltChange {
+    /// Absolute belt position (machine Z, mm) from which this applies.
+    pub at: f64,
+    pub nozzle_temp: Option<f64>,
+    pub pressure_advance: Option<f64>,
+    pub retract_length: Option<f64>,
+    pub fan: Option<f64>,
+    /// Shown in the G-code next to the change.
+    pub label: String,
+}
 
 /// One object on the belt, already placed in world coordinates.
 #[derive(Clone, Debug, Default)]
@@ -49,18 +85,21 @@ impl PlateObject {
     }
 
     pub fn has_paint(&self, tag: u8) -> bool {
-        self.paint.iter().any(|&p| p == tag)
+        let m = paint_mask(tag);
+        self.paint.iter().any(|&p| p & m == tag)
     }
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct Plate {
     pub objects: Vec<PlateObject>,
+    /// Settings that change along the belt (calibration prints).
+    pub changes: Vec<BeltChange>,
 }
 
 impl Plate {
     pub fn single(mesh: Mesh) -> Self {
-        Plate { objects: vec![PlateObject::new("Object", mesh)] }
+        Plate { objects: vec![PlateObject::new("Object", mesh)], changes: Vec::new() }
     }
 
     pub fn bounds(&self) -> Option<crate::mesh::Aabb> {
@@ -111,7 +150,7 @@ impl Plate {
         }
         let Some(b) = self.bounds() else { return self.clone() };
         let len = b.size()[1];
-        let mut out = Plate::default();
+        let mut out = Plate { objects: Vec::new(), changes: self.changes.clone() };
         for k in 0..copies {
             for o in &self.objects {
                 let mut c = o.clone();
@@ -210,33 +249,60 @@ pub fn slice_plate(plate: &Plate, s: &Settings, progress: Progress) -> Result<Sl
         .collect();
     let any_support = wants_support.iter().any(|w| *w);
 
+    // Belt grip: footprints, brim area, and parts that barely touch the belt.
+    let footprints: Vec<Shapes> = objects.iter().map(|o| crate::brim::footprint(&o.mesh)).collect();
+    let brim_region = if s.process.brim_type != BrimType::None {
+        crate::brim::region(&footprints, &s.process)
+    } else {
+        for (o, f) in objects.iter().zip(&footprints) {
+            if let Some(w) = crate::brim::contact_warning(&o.name, &o.mesh, f) {
+                warnings.push(w);
+            }
+        }
+        Vec::new()
+    };
+    let brim_y = crate::brim::y_range(&brim_region);
+
     progress(0.05, "Planning layers");
     let p = &s.process;
     // On a belt, a support column under a point at height z is printed
     // z·cot θ of belt travel *before* that point, so supports may need layers
     // ahead of the part's first layer.
     let max_z = plate.bounds().map(|b| b.max[2]).unwrap_or(0.0);
-    let lead = if any_support {
-        (max_z * t.cos / t.sin / t.belt_step(p.layer_height)).ceil() as usize + 1
-    } else {
-        0
-    };
     let z_min = machine.iter().map(|m| m.z_min).fold(f64::MAX, f64::min);
     let z_max = machine.iter().map(|m| m.z_max).fold(f64::MIN, f64::max);
-    let plan: Vec<LayerPlan> = if p.adaptive_layers {
+    let lead_step = t.belt_step(p.layer_height);
+    let mut lead = if any_support { (max_z * t.cos / t.sin / lead_step).ceil() as usize + 1 } else { 0 };
+    if let Some((y0, _)) = brim_y {
+        // The brim reaches the belt ahead of the part.
+        lead = lead.max(((z_min - y0) / lead_step).ceil().max(0.0) as usize);
+    }
+    // Painted "fine layers".
+    let fine: Vec<(f64, f64)> = objects
+        .iter()
+        .zip(&machine)
+        .filter(|(o, _)| o.has_paint(PAINT_FINE))
+        .flat_map(|(o, m)| painted_ranges(m, &o.paint, PAINT_FINE))
+        .collect();
+    let mut plan: Vec<LayerPlan> = if p.adaptive_layers || !fine.is_empty() {
         let pairs: Vec<(&Mesh, &MachineMesh)> = objects.iter().map(|o| &o.mesh).zip(machine.iter()).collect();
-        plan_adaptive(
-            &pairs,
-            &t,
-            p.adaptive_min_height,
-            p.adaptive_max_height,
-            p.adaptive_max_cusp,
-            p.layer_height,
-            lead,
-        )
+        let (lo, hi, cusp) = if p.adaptive_layers {
+            (p.adaptive_min_height, p.adaptive_max_height, p.adaptive_max_cusp)
+        } else {
+            (p.painted_layer_height.min(p.layer_height), p.layer_height, f64::INFINITY)
+        };
+        plan_adaptive(&pairs, &t, lo, hi, cusp, p.layer_height, lead, &fine, p.painted_layer_height)
     } else {
         plan_uniform(z_min, z_max, p.layer_height, &t, lead)
     };
+    if let (Some((_, y1)), Some(last)) = (brim_y, plan.last().copied()) {
+        // ...and past its end.
+        let mut lo = last.lo + last.step;
+        while lo < y1 {
+            plan.push(LayerPlan { lo, step: lead_step, height: p.layer_height });
+            lo += lead_step;
+        }
+    }
     if plan.is_empty() {
         return Err("Slicing produced no layers. Is the model watertight and on the belt?".into());
     }
@@ -299,9 +365,30 @@ pub fn slice_plate(plate: &Plate, s: &Settings, progress: Progress) -> Result<Sl
         vec![SupportLayer::default(); n]
     };
 
+    // Painted seams.
+    let seam_paint = |k: usize, tag: u8| -> Vec<Shapes> {
+        if objects[k].has_paint(tag) {
+            paint_regions(&machine[k], &objects[k].paint, tag, &plan, p.line_width * 2.0)
+        } else {
+            Vec::new()
+        }
+    };
+    let mut seam_enforce: Vec<Vec<Shapes>> = (0..objects.len()).map(|k| seam_paint(k, PAINT_SEAM)).collect();
+    let mut seam_block: Vec<Vec<Shapes>> = (0..objects.len()).map(|k| seam_paint(k, PAINT_NO_SEAM)).collect();
+    let mut brims: Vec<Vec<ExtrusionPath>> = if brim_region.is_empty() {
+        Vec::new()
+    } else {
+        plan.par_iter().map(|pl| crate::brim::layer_paths(&brim_region, pl, p.first_layer_width)).collect()
+    };
+
     // Drop leading layers that ended up with nothing to print.
     let first = (0..n)
-        .find(|&i| !all[i].shapes.is_empty() || !supports[i].body.is_empty() || !supports[i].interface.is_empty())
+        .find(|&i| {
+            !all[i].shapes.is_empty()
+                || !supports[i].body.is_empty()
+                || !supports[i].interface.is_empty()
+                || brims.get(i).is_some_and(|b| !b.is_empty())
+        })
         .unwrap_or(0);
     let z_origin = plan[first].lo;
     if first > 0 {
@@ -317,14 +404,37 @@ pub fn slice_plate(plate: &Plate, s: &Settings, progress: Progress) -> Result<Sl
             fix(o);
         }
         supports.drain(..first);
+        for v in seam_enforce.iter_mut().chain(seam_block.iter_mut()) {
+            if !v.is_empty() {
+                v.drain(..first);
+            }
+        }
+        if !brims.is_empty() {
+            brims.drain(..first);
+        }
     }
     tm("supports");
 
     progress(0.3, "Building toolpaths");
     let seam_x = plate.bounds().map(|b| b.max[0]).unwrap_or(0.0) + 1000.0;
-    let obj_layers: Vec<ObjectLayers> =
-        obj_settings.into_iter().zip(obj_slices).map(|(s, slices)| ObjectLayers { s, slices }).collect();
-    let ctx = LayerCtx { s, t, objects: &obj_layers, supports: &supports, seam_x };
+    let mut obj_layers: Vec<ObjectLayers> = obj_settings
+        .into_iter()
+        .zip(obj_slices)
+        .zip(seam_enforce.into_iter().zip(seam_block))
+        .map(|((s, slices), (se, sb))| {
+            let mut o = ObjectLayers::new(s, slices);
+            o.seam_enforce = se;
+            o.seam_block = sb;
+            o
+        })
+        .collect();
+    for o in &mut obj_layers {
+        if o.s.process.infill_pattern == crate::settings::InfillPattern::Lightning && o.s.process.infill_density > 0.001 {
+            o.lightning = crate::lightning::generate(o, &t);
+        }
+    }
+    tm("lightning");
+    let ctx = LayerCtx { s, t, objects: &obj_layers, supports: &supports, seam_x, brims: &brims };
     let done = AtomicUsize::new(0);
     let n = all.len();
     let layers: Vec<LayerPaths> = (0..n)
@@ -341,7 +451,7 @@ pub fn slice_plate(plate: &Plate, s: &Settings, progress: Progress) -> Result<Sl
 
     tm("toolpaths");
     progress(0.92, "Writing G-code");
-    let out = gcode::write_gcode(s, &layers, &all);
+    let out = gcode::write_gcode(s, &layers, &all, &plate.changes, z_origin);
     tm("gcode");
     if s.process.support_enabled && supports.iter().all(|l| l.body.is_empty() && l.interface.is_empty()) {
         warnings.push("Supports are on, but no overhang needed them.".into());
@@ -355,6 +465,7 @@ pub fn slice_plate(plate: &Plate, s: &Settings, progress: Progress) -> Result<Sl
         slice_ms: t0.elapsed().as_millis(),
         z_origin,
         gantry_angle: s.printer.gantry_angle,
+        planar: false,
     })
 }
 
@@ -549,6 +660,146 @@ mod tests {
             let area = (bb.max[0] - bb.min[0] + wavg) * (bb.max[1] - bb.min[1] + wavg);
             assert!((vol / area - 1.0).abs() < 0.1, "{t} mm wall: lines cover {vol:.2} of {area:.2} mm²");
         }
+    }
+
+    fn gcode_for(plate: &Plate, s: &Settings) -> SliceResult {
+        slice_plate(plate, s, &|_, _| {}).unwrap()
+    }
+
+    #[test]
+    fn scarf_seams_ramp_the_nozzle() {
+        let mut m = Mesh::cylinder(10.0, 10.0, 64);
+        m.place_on_belt(200.0);
+        let mut s = Settings::default();
+        s.process.scarf_seam = true;
+        let r = slice(&m, &s, &|_, _| {}).unwrap();
+        // Extruding moves that also move the belt (Z) only happen on scarfs.
+        let ramps = r.gcode.lines().filter(|l| l.starts_with("G1 X") && l.contains(" Z") && l.contains(" E")).count();
+        assert!(ramps > r.layers.len() * 3, "only {ramps} ramp moves");
+        s.process.scarf_seam = false;
+        let plain = slice(&m, &s, &|_, _| {}).unwrap();
+        assert!(!plain.gcode.lines().any(|l| l.starts_with("G1 X") && l.contains(" Z") && l.contains(" E")));
+        // the same plastic either way (within 1%)
+        let f = (r.stats.filament_mm / plain.stats.filament_mm - 1.0).abs();
+        assert!(f < 0.01, "filament differs by {:.2}%", f * 100.0);
+    }
+
+    #[test]
+    fn fuzzy_skin_roughens_outer_walls() {
+        let mut m = Mesh::cube([20.0, 20.0, 10.0]);
+        m.place_on_belt(200.0);
+        let mut s = Settings::default();
+        let outer_pts = |r: &SliceResult| -> usize {
+            r.layers[r.layers.len() / 2].paths.iter().filter(|p| p.role == Role::OuterWall).map(|p| p.points.len()).sum()
+        };
+        let plain = slice(&m, &s, &|_, _| {}).unwrap();
+        s.process.fuzzy_skin = true;
+        let fuzzy = slice(&m, &s, &|_, _| {}).unwrap();
+        assert!(outer_pts(&fuzzy) > 10 * outer_pts(&plain), "{} vs {}", outer_pts(&fuzzy), outer_pts(&plain));
+    }
+
+    #[test]
+    fn painted_seam_is_used() {
+        let mut m = Mesh::cube([20.0, 20.0, 10.0]);
+        m.place_on_belt(200.0);
+        let b = m.bounds();
+        let mut o = PlateObject::new("A", m.clone());
+        // paint the faces on the low-X side ("left")
+        o.paint = m
+            .triangles
+            .iter()
+            .map(|t| {
+                let xs: Vec<f64> = t.iter().map(|&v| m.vertices[v as usize][0]).collect();
+                if xs.iter().all(|x| (x - b.min[0]).abs() < 1e-6) { PAINT_SEAM } else { 0 }
+            })
+            .collect();
+        let plate = Plate { objects: vec![o], changes: Vec::new() };
+        let r = gcode_for(&plate, &Settings::default());
+        let mid = &r.layers[r.layers.len() / 2];
+        let outer = mid.paths.iter().find(|p| p.role == Role::OuterWall && p.closed).unwrap();
+        assert!(outer.points[0][0] < b.min[0] + 1.5, "seam at x = {}", outer.points[0][0]);
+    }
+
+    #[test]
+    fn brim_and_ears_on_the_belt() {
+        let mut m = Mesh::cube([20.0, 20.0, 10.0]);
+        m.place_on_belt(200.0);
+        let mut s = Settings::default();
+        let plain = slice(&m, &s, &|_, _| {}).unwrap();
+        s.process.brim_type = crate::settings::BrimType::MouseEars;
+        let r = slice(&m, &s, &|_, _| {}).unwrap();
+        let brim: Vec<_> = r.layers.iter().flat_map(|l| &l.paths).filter(|p| p.role == Role::Brim).collect();
+        assert!(brim.len() > 20, "{} brim lines", brim.len());
+        // ears reach ahead of the part, so the print starts earlier on the belt
+        assert!(r.z_origin < plain.z_origin - 3.0, "{} vs {}", r.z_origin, plain.z_origin);
+        assert!(brim.iter().all(|p| p.points.iter().all(|q| q[1] < 0.6)));
+        // a tiny footprint triggers a warning when there is no brim
+        let mut pin = Mesh::cylinder(1.5, 30.0, 24);
+        pin.place_on_belt(200.0);
+        let w = slice(&pin, &Settings::default(), &|_, _| {}).unwrap().warnings;
+        assert!(w.iter().any(|x| x.contains("belt")), "{w:?}");
+    }
+
+    #[test]
+    fn painted_fine_layers() {
+        let mut m = Mesh::cube([20.0, 40.0, 10.0]);
+        m.place_on_belt(200.0);
+        let (m, parent) = m.subdivide(2.0, 100_000);
+        let _ = parent;
+        let b = m.bounds();
+        let mut o = PlateObject::new("A", m.clone());
+        // paint the back half of the part (along the belt)
+        let mid_y = (b.min[1] + b.max[1]) * 0.5;
+        o.paint = m
+            .triangles
+            .iter()
+            .map(|t| if t.iter().all(|&v| m.vertices[v as usize][1] > mid_y + 5.0) { PAINT_FINE } else { 0 })
+            .collect();
+        let plate = Plate { objects: vec![o], changes: Vec::new() };
+        let s = Settings::default();
+        let r = gcode_for(&plate, &s);
+        let thin = r.layers.iter().filter(|l| (l.height - s.process.painted_layer_height).abs() < 1e-6).count();
+        let normal = r.layers.iter().filter(|l| (l.height - s.process.layer_height).abs() < 1e-6).count();
+        assert!(thin > 50 && normal > 30, "{thin} fine layers, {normal} normal");
+    }
+
+    #[test]
+    fn cubic_infill_patterns() {
+        let mut m = Mesh::cube([40.0, 40.0, 40.0]);
+        m.place_on_belt(200.0);
+        let mut s = Settings::default();
+        let len = |r: &SliceResult| -> f64 {
+            r.layers.iter().flat_map(|l| &l.paths).filter(|p| p.role == Role::SparseInfill).map(|p| p.length()).sum()
+        };
+        s.process.infill_pattern = crate::settings::InfillPattern::Cubic;
+        let c = len(&slice(&m, &s, &|_, _| {}).unwrap());
+        s.process.infill_pattern = crate::settings::InfillPattern::AdaptiveCubic;
+        let a = len(&slice(&m, &s, &|_, _| {}).unwrap());
+        s.process.infill_pattern = crate::settings::InfillPattern::Grid;
+        let g = len(&slice(&m, &s, &|_, _| {}).unwrap());
+        // cubic uses about as much as grid at the same density; adaptive less
+        assert!((c / g - 1.0).abs() < 0.25, "cubic {c:.0} vs grid {g:.0}");
+        assert!(a < c * 0.95 && a > c * 0.2, "adaptive {a:.0} vs cubic {c:.0}");
+    }
+
+    #[test]
+    fn belt_changes_in_gcode() {
+        let mut m = Mesh::cube([20.0, 40.0, 5.0]);
+        m.place_on_belt(200.0);
+        let mut plate = Plate::single(m);
+        plate.changes = vec![
+            BeltChange { at: 10.0, nozzle_temp: Some(205.0), retract_length: Some(1.5), label: "A".into(), ..Default::default() },
+            BeltChange { at: 20.0, pressure_advance: Some(0.08), fan: Some(50.0), label: "B".into(), ..Default::default() },
+        ];
+        let r = gcode_for(&plate, &Settings::default());
+        let g = &r.gcode;
+        let a = g.find("; calibration: A").expect("change A");
+        let b = g.find("; calibration: B").expect("change B");
+        assert!(a < b);
+        assert!(g[a..b].contains("M104 S205"));
+        assert!(g[b..].contains("SET_PRESSURE_ADVANCE ADVANCE=0.0800"));
+        assert!(g[a..].contains("G1 E-1.50000") || g[a..].contains("E-0.45000"), "retraction not changed");
+        assert!(g[b..].contains("M106 S127") || g[b..].contains("M106 S128"));
     }
 
     #[test]

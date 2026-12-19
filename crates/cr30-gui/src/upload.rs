@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-fn base_url(host: &str) -> String {
+pub(crate) fn base_url(host: &str) -> String {
     let h = host.trim().trim_end_matches('/');
     let h = if h.starts_with("http://") || h.starts_with("https://") { h.to_string() } else { format!("http://{h}") };
     // Moonraker listens on 7125 unless the user gave a port.
@@ -14,7 +14,7 @@ fn base_url(host: &str) -> String {
     }
 }
 
-fn agent() -> ureq::Agent {
+pub(crate) fn agent() -> ureq::Agent {
     ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(120)))
         .timeout_connect(Some(Duration::from_secs(5)))

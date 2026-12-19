@@ -5,7 +5,7 @@
 //! Slicer's own data lives in `Metadata/cr30_project.toml`.
 
 use crate::mesh::{Mesh, MeshError};
-use crate::pipeline::{Plate, PlateObject};
+use crate::pipeline::{BeltChange, Plate, PlateObject};
 use crate::settings::{ObjectOverrides, Settings};
 use serde::{Deserialize, Serialize};
 use std::fmt::Write as _;
@@ -18,6 +18,8 @@ struct ProjectFile {
     version: u32,
     settings: Settings,
     objects: Vec<ProjectObject>,
+    #[serde(default)]
+    changes: Vec<BeltChange>,
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -127,6 +129,7 @@ pub fn save_3mf(plate: &Plate, settings: &Settings) -> Result<Vec<u8>, MeshError
                     paint: encode_paint(&o.paint),
                 })
                 .collect(),
+            changes: plate.changes.clone(),
         };
         let text = toml::to_string_pretty(&proj).map_err(|e| MeshError::Invalid(e.to_string()))?;
         zip.start_file(PROJECT_FILE, opts).map_err(io)?;
@@ -166,6 +169,9 @@ pub fn load_3mf(data: &[u8]) -> Result<LoadedProject, MeshError> {
         }
         plate.objects.push(o);
     }
+    if let Some(p) = &proj {
+        plate.changes = p.changes.clone();
+    }
     Ok(LoadedProject { plate, settings: proj.map(|p| p.settings) })
 }
 
@@ -182,7 +188,10 @@ mod tests {
         a.paint = vec![0, 0, 1, 1, 1, 2, 0, 0, 0, 0, 0, 0];
         let mut b = PlateObject::new("Pin", Mesh::cube([5.0, 5.0, 20.0]));
         b.mesh.translate([30.0, 0.0, 0.0]);
-        let plate = Plate { objects: vec![a, b] };
+        let plate = Plate {
+            objects: vec![a, b],
+            changes: vec![BeltChange { at: 12.5, nozzle_temp: Some(205.0), label: "205 °C".into(), ..Default::default() }],
+        };
         let mut s = Settings::default();
         s.process.wall_count = 4;
         s.material = crate::settings::MaterialSettings::petg();
@@ -194,6 +203,7 @@ mod tests {
         assert_eq!(l.plate.objects[0].paint, plate.objects[0].paint);
         assert!(l.plate.objects[1].paint.is_empty());
         assert_eq!(l.plate.objects[1].mesh.bounds().min[0], 30.0);
+        assert_eq!(l.plate.changes, plate.changes);
         let ls = l.settings.unwrap();
         assert_eq!(ls.process.wall_count, 4);
         assert_eq!(ls.material.filament_type, "PETG");
