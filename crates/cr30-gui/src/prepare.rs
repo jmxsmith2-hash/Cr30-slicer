@@ -867,6 +867,36 @@ impl App {
                 pr.belt_direction = if reversed { -1.0 } else { 1.0 };
             }
             f.num(ui, "Belt scale", &mut pr.belt_scale, 0.1..=10.0, 0.001, "");
+            if f.hit(ui, "Belt levelling") {
+                ui.collapsing(format!("Belt levelling ({} points)", pr.belt_level.len()), |ui| {
+                    ui.label("If the belt isn't level across its width: at each point, the gantry height (Y) where the nozzle just touches the belt. Every move is raised to follow it. Leave empty for a level belt, and redo it after levelling the belt by hand.");
+                    let mut remove = None;
+                    for (i, p) in pr.belt_level.iter_mut().enumerate() {
+                        ui.horizontal(|ui| {
+                            ui.label("X");
+                            ui.add(egui::DragValue::new(&mut p[0]).speed(1.0).range(0.0..=500.0).suffix(" mm"));
+                            ui.label("touches at Y");
+                            ui.add(egui::DragValue::new(&mut p[1]).speed(0.01).range(-5.0..=10.0).max_decimals(3).suffix(" mm"));
+                            if ui.small_button("✕").on_hover_text("Remove this point").clicked() {
+                                remove = Some(i);
+                            }
+                        });
+                    }
+                    if let Some(i) = remove {
+                        pr.belt_level.remove(i);
+                    }
+                    ui.horizontal(|ui| {
+                        if ui.button("Add point").clicked() {
+                            let x = pr.belt_level.iter().map(|p| p[0]).fold(f64::NAN, f64::max);
+                            let x = if x.is_nan() { 15.0 } else { (x + 50.0).min(pr.bed_width - 10.0) };
+                            pr.belt_level.push([x, 0.0]);
+                        }
+                        if !pr.belt_level.is_empty() && ui.button("Clear (belt is level)").clicked() {
+                            pr.belt_level.clear();
+                        }
+                    });
+                });
+            }
             f.num(ui, "Nozzle diameter", &mut pr.nozzle_diameter, 0.1..=1.2, 0.05, "mm");
             f.num(ui, "Max acceleration", &mut pr.max_accel, 100.0..=30000.0, 100.0, "mm/s²");
             f.num(ui, "Max speed", &mut pr.max_speed, 10.0..=1000.0, 5.0, "mm/s");

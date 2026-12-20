@@ -112,8 +112,8 @@ pub struct PrinterSettings {
     /// more pressure advance than a direct drive.
     pub bowden: bool,
     /// Belt levelling: `[x, y]` points across the belt, where `y` is the
-    /// gantry height (machine Y) at which paper just drags under the nozzle
-    /// at that `x`. Every move is raised to follow them (see `level`).
+    /// gantry height (machine Y) at which the nozzle just touches the belt
+    /// at that `x` (measure a gap with feeler gauges and subtract it). Every move is raised to follow them (see `level`).
     /// Empty: the belt is taken to be at Y = 0 everywhere.
     pub belt_level: Vec<[f64; 2]>,
     pub retract_length: f64,
@@ -145,7 +145,7 @@ impl Default for PrinterSettings {
             nozzle_diameter: 0.4,
             filament_diameter: 1.75,
             max_accel: 3000.0,
-            max_speed: 300.0,
+            max_speed: 150.0, // the firmware allows 300, but a stock CR-30 grinds and skips above ~150
             travel_speed: 150.0, // a stock CR-30 grinds and skips at 250
             travel_accel: 3000.0,
             square_corner_velocity: 5.0,

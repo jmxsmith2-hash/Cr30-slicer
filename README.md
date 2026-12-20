@@ -53,6 +53,17 @@ works in belt space from the start:
   (dense only near top surfaces, sparse deep inside) and **lightning** (branching
   supports that only hold up the top surfaces: the fastest and lightest, for parts that
   only need to look right).
+- **Wavy infill** (optional). The belt rolls slightly back and forth under the infill,
+  in the same egg-crate wave on every layer, so the layers nest into each other instead
+  of lying flat. It fades out near walls and at line ends, and those lines slow down so
+  the belt never goes faster than 5 mm/s. In a first snap test the wavy bar broke across
+  several layers instead of along one, and was slightly stronger.
+- **Bowden or direct drive.** The stock CR-30's Bowden extruder (motor on the frame) is
+  the default, with longer retraction and more pressure advance to match, and calibration
+  ranges that suit it. Switch it off for a direct-drive conversion.
+- **Belt levelling.** If the belt isn't level across its width, enter where the nozzle
+  just touches it at a few points across (**Printer > Belt levelling**), and every move is
+  raised to follow the belt.
 - **Belt grip.** A **brim** or **mouse ears** at the corners of the face that touches the
   belt, and a warning when a part's belt contact looks too small or too narrow for its
   height.
@@ -75,7 +86,7 @@ works in belt space from the start:
   temperatures, flow limit, fan, pressure advance and retraction.
 - **G-code self-check.** After every slice the G-code is replayed move by move and
   checked against the CR-30: it stays inside the travel limits and on the belt, the belt
-  only ever moves forward, the hotend is hot before it extrudes, every line lays down a
+  only ever moves forward (wavy infill may roll it back, but only by its wave height), the hotend is hot before it extrudes, every line lays down a
   sensible amount of plastic for its feature, flow stays within what the hotend can melt,
   the commands are ones your firmware (Klipper or Marlin) knows, and the start and end
   code home, heat, purge and shut down in the right order. Problems show in the print
@@ -180,8 +191,18 @@ turns the motors off. Belt moves run at 5 mm/s, the stock limit.
 
 - **Max volumetric flow** defaults to 11 mm³/s for PLA, which suits the stock CR-30
   hotend with a hardened or steel nozzle. If you see under-extrusion at speed, lower it.
+- **Speed.** The firmware allows 300 mm/s, but a stock CR-30 grinds and skips steps
+  above about 150 mm/s, so print and travel speeds are capped at 150 by default.
 - Accelerations default to the reference config's 3000 mm/s². Raise them only after
-  tuning input shaping on the Sonic Pad.
+  tuning input shaping on the Sonic Pad: tape the Sonic Pad's G-sensor firmly to the print
+  head, uncomment `[mcu rpi]`, `[adxl345]` and `[resonance_tester]` in `printer.cfg`,
+  restart, then run `SHAPER_CALIBRATE` and `SAVE_CONFIG`. On one stock CR-30 the gantry
+  (Y) direction was the weak one: it allowed about 6400 mm/s² against 20,000 across the
+  belt.
+- **Uneven belt.** Home, then at the left, middle and right of the belt lower the nozzle
+  (from the console, e.g. `G1 X15 Y1.5`) and measure the gap with feeler gauges. The
+  touch height there is the Y you moved to minus the gap; enter the three points under
+  **Printer > Belt levelling**. Redo them (or clear them) after levelling the belt by hand.
 - **Stock Marlin:** choose **Marlin (stock)** in **Printer setup**, or use
   `profiles/cr30-marlin-pla-standard.toml`.
 - **Arc fitting on Klipper:** if you turn on **Printer > Arc fitting**, add this to
@@ -236,6 +257,8 @@ cr30-slice model.stl -o model.gcode --preset standard --infill 20 --supports --c
 cr30-slice bracket.stl hinge.stl --tree --material petg --save-project plate.3mf
 cr30-slice figurine.stl --preset detail --adaptive --arcs
 cr30-slice part.stl --scarf --brim ears --infill-pattern adaptive-cubic
+cr30-slice bracket.stl --wavy                     # wavy infill
+cr30-slice --wavy-test                            # plain vs wavy test bars, to snap
 cr30-slice --calibrate flow                       # also: pa, temp, retraction, belt
 cr30-slice --inspect print.gcode                  # stats of any G-code file
 cr30-slice --check print.gcode                    # replay it and report problems
@@ -275,9 +298,15 @@ file and starts printing it, so only run it with the printer idle).
 - The webcam view shows snapshots every few seconds, not a live video stream.
 - Time estimates for opened G-code files from other slicers ignore acceleration, so they
   read short.
-- Scarf seams ramp the flow, not the height: lowering the nozzle for a height ramp would
-  mean running the belt backwards, which a belt printer shouldn't do mid-layer.
+- Scarf seams ramp the flow, not the height: a height ramp would mean running the belt
+  backwards by a whole layer mid-loop. (Wavy infill only rolls it back by a fraction of a
+  layer.)
+- Round parts lying on their side touch the belt along a thin strip and print badly even
+  with supports. Stand them up where they fit. The gantry reaches about 167 mm above the
+  belt (240 mm of travel at about 44°).
 - The self-check knows the CR-30's reference limits, not your printer's actual config:
   if your `printer.cfg` or `M503` shows different limits, change the printer settings to
   match.
-- None of this has been tested on a real CR-30 yet. Follow the safe first test above.
+- Tested on one stock CR-30 (Bowden, Klipper on a Sonic Pad): calibration prints, test
+  parts. Other machines will differ, so follow the safe first test
+  above.
