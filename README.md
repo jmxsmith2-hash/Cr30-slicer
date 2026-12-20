@@ -307,6 +307,5 @@ file and starts printing it, so only run it with the printer idle).
 - The self-check knows the CR-30's reference limits, not your printer's actual config:
   if your `printer.cfg` or `M503` shows different limits, change the printer settings to
   match.
-- Tested on one stock CR-30 (Bowden, Klipper on a Sonic Pad): calibration prints, test
-  parts. Other machines will differ, so follow the safe first test
-  above.
+- Tested on one stock CR-30 (Bowden, Klipper on a Sonic Pad) with the calibration
+  prints and test parts. Other machines will differ, so follow the safe first test above.
