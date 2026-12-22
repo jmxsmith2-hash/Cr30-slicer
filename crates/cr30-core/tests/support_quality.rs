@@ -552,3 +552,22 @@ fn supports_stand_without_their_sheet() {
         }
     }
 }
+
+/// Supports standing on the model get a warning; ones on the belt don't.
+#[test]
+fn warns_about_supports_on_the_model() {
+    let on_model = |name: &str, style: SupportStyle| {
+        let mut m = shapes().into_iter().find(|s| s.0 == name).unwrap().1;
+        m.place_on_belt(200.0);
+        let r = pipeline::slice(&m, &settings(Some(style)), &|_, _| {}).unwrap();
+        r.warnings.iter().any(|w| w.contains("stand on the model"))
+    };
+    for style in [SupportStyle::Grid, SupportStyle::Tree] {
+        for name in ["vase with cone roof", "vase on its side"] {
+            assert!(on_model(name, style), "{style:?}: no warning for the supports inside {name}");
+        }
+        for name in ["sphere r15", "cylinder across belt", "vase on a foot", "cone on its tip"] {
+            assert!(!on_model(name, style), "{style:?}: {name} warns, but its supports stand on the belt");
+        }
+    }
+}

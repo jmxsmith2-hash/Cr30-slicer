@@ -157,6 +157,23 @@ pub fn generate(all: &[LayerSlice], ov: &[Shapes], s: &Settings, t: &BeltTransfo
     sup
 }
 
+/// Support plastic standing on the model itself rather than on the belt
+/// (inside a cavity, or on a lower surface of the part), mm³.
+pub fn volume_on_model(slices: &[LayerSlice], sup: &[SupportLayer], t: &BeltTransform, w: f64) -> f64 {
+    (1..slices.len().min(sup.len()))
+        .into_par_iter()
+        .map(|i| {
+            let body = &sup[i].body;
+            if body.is_empty() || slices[i - 1].shapes.is_empty() {
+                return 0.0;
+            }
+            let up = geom::translate(&slices[i - 1].shapes, 0.0, t.normal_shift_dz(slices[i].z - slices[i - 1].z));
+            let on = geom::intersection(body, &geom::offset(&up, w * 0.5));
+            geom::shapes_area(&on) * slices[i].height
+        })
+        .sum()
+}
+
 /// X ranges where `shapes` come within `y` mm of the belt.
 fn belt_ranges(shapes: &Shapes, y: f64) -> Vec<(f64, f64)> {
     if shapes.is_empty() {

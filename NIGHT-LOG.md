@@ -115,3 +115,46 @@ foot flare starts, which keeps every piece convex.
 - The earlier "trees are twice as slow" was mostly the background sweep competing
   for CPU.
 - New `geom::convex_hull`, with a unit test.
+
+## 07:40 UTC: supports-on-model warning, broken and odd model files
+
+**New warning: supports standing on the model.** When over 5 mm³ of support stands on
+the model itself rather than the belt (inside a cavity, or on a lower surface), slicing
+now warns: such supports leave marks and can be hard to get out of a narrow opening;
+paint a blocker or turn the part. Measured on the test shapes:
+
+- The two vases with supports inside score 10–81 mm³, so they warn.
+- Every shape whose supports stand on the belt scores 2.4 at most, so none warns.
+
+The app and the CLI already show slicing warnings. Test:
+`warns_about_supports_on_the_model`.
+
+**Broken and odd model files.** I made 24 bad inputs and sliced each one:
+
+- empty and zero-byte files
+- one triangle, a flat square
+- NaN and infinite coordinates
+- flipped normals, duplicate faces, overlapping and nested cubes
+- degenerate triangles
+- a 0.05 mm speck, a 0.3 mm needle, a model 100 m away
+- truncated files, wrong triangle counts
+- good and bad ASCII files, random bytes
+- broken 3MFs
+
+Nothing crashed. Fixed:
+
+- **Binary STL with a wrong triangle count** (some exporters write 0) was refused. It
+  now loads by the file size, as other slicers do. Stray bytes after the triangles
+  are ignored.
+- **A cut-short STL** now says "the STL file is cut short: it should hold 12 triangles
+  but holds only 11". Random bytes say "not a readable STL file".
+- **Infinite coordinates** gave "inf is inf mm wide". Triangles with NaN, infinite or
+  absurd (>10 km) coordinates are now left out on load.
+- **A speck smaller than one line** got "Is the model watertight?". It now says it's
+  too small to print.
+- **A model thinner than one line** now gets a warning that it won't print. The
+  trigger is one line width, so legitimate 0.8 mm walls don't warn.
+
+Tests: `stl_with_a_wrong_count_loads_by_its_size`,
+`cut_short_and_garbage_stl_files_say_so`, `non_finite_triangles_are_left_out`,
+`specks_are_refused_and_needles_warned`.

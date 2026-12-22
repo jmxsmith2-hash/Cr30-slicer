@@ -43,6 +43,11 @@ impl Mesh {
         let mut triangles = Vec::with_capacity(tris.len());
         let q = |v: f64| (v * 1e5).round() as i64; // 10 nm weld tolerance
         for t in tris {
+            // Broken exporters write NaN or infinite coordinates: such a
+            // triangle has no place in the model, so it is left out.
+            if t.iter().flatten().any(|v| !v.is_finite() || v.abs() > 1e7) {
+                continue;
+            }
             let mut idx = [0u32; 3];
             for k in 0..3 {
                 let key = [q(t[k][0]), q(t[k][1]), q(t[k][2])];
@@ -74,19 +79,44 @@ impl Mesh {
 
     pub fn from_stl_bytes(data: &[u8]) -> Result<Mesh, MeshError> {
         // Binary STL: 80 byte header + u32 count + 50 bytes per triangle.
+        let binary = |n: usize| {
+            let mut tris = Vec::with_capacity(n);
+            for i in 0..n {
+                let o = 84 + i * 50 + 12;
+                let f = |k: usize| {
+                    let b = &data[o + k * 4..o + k * 4 + 4];
+                    f32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f64
+                };
+                tris.push([[f(0), f(1), f(2)], [f(3), f(4), f(5)], [f(6), f(7), f(8)]]);
+            }
+            Mesh::from_soup(&tris)
+        };
+        let ascii = {
+            let head = &data[..data.len().min(1024)];
+            let t = String::from_utf8_lossy(head).to_ascii_lowercase();
+            t.trim_start().starts_with("solid") && (t.contains("facet") || t.contains("endsolid"))
+        };
         if data.len() >= 84 {
             let n = u32::from_le_bytes([data[80], data[81], data[82], data[83]]) as usize;
             if 84 + n * 50 == data.len() {
-                let mut tris = Vec::with_capacity(n);
-                for i in 0..n {
-                    let o = 84 + i * 50 + 12;
-                    let f = |k: usize| {
-                        let b = &data[o + k * 4..o + k * 4 + 4];
-                        f32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f64
-                    };
-                    tris.push([[f(0), f(1), f(2)], [f(3), f(4), f(5)], [f(6), f(7), f(8)]]);
+                return Ok(binary(n));
+            }
+            if !ascii {
+                // Some exporters write a wrong triangle count (often 0): the
+                // file size says how many there are.
+                if (data.len() - 84) % 50 == 0 && data.len() > 84 {
+                    return Ok(binary((data.len() - 84) / 50));
                 }
-                return Ok(Mesh::from_soup(&tris));
+                // Extra bytes after the triangles are ignored.
+                if n > 0 && 84 + n * 50 < data.len() {
+                    return Ok(binary(n));
+                }
+                let have = (data.len() - 84) / 50;
+                if n > 0 && have * 2 >= n {
+                    return Err(MeshError::Invalid(format!(
+                        "the STL file is cut short: it should hold {n} triangles but holds only {have}"
+                    )));
+                }
             }
         }
         // ASCII STL
@@ -102,7 +132,7 @@ impl Mesh {
             }
         }
         if verts.is_empty() || verts.len() % 3 != 0 {
-            return Err(MeshError::Invalid("could not parse STL".into()));
+            return Err(MeshError::Invalid("not a readable STL file".into()));
         }
         let tris: Vec<[[f64; 3]; 3]> = verts.chunks(3).map(|c| [c[0], c[1], c[2]]).collect();
         Ok(Mesh::from_soup(&tris))
@@ -593,6 +623,58 @@ fn emit_object(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A binary STL of `m`, with `count` written in the header.
+    fn stl_bytes(m: &Mesh, count: u32) -> Vec<u8> {
+        let mut b = vec![b' '; 80];
+        b.extend(count.to_le_bytes());
+        for t in &m.triangles {
+            b.extend([0u8; 12]);
+            for &i in t {
+                for k in 0..3 {
+                    b.extend((m.vertices[i as usize][k] as f32).to_le_bytes());
+                }
+            }
+            b.extend([0u8; 2]);
+        }
+        b
+    }
+
+    #[test]
+    fn stl_with_a_wrong_count_loads_by_its_size() {
+        let c = Mesh::cube([10.0, 10.0, 10.0]);
+        for count in [0, 3, 1000] {
+            let m = Mesh::from_stl_bytes(&stl_bytes(&c, count)).unwrap();
+            assert_eq!(m.triangles.len(), 12, "count {count}");
+            assert_eq!(m.open_edges(), 0);
+        }
+        // a few stray bytes after the triangles are ignored
+        let mut b = stl_bytes(&c, 12);
+        b.extend([0u8; 7]);
+        assert_eq!(Mesh::from_stl_bytes(&b).unwrap().triangles.len(), 12);
+    }
+
+    #[test]
+    fn cut_short_and_garbage_stl_files_say_so() {
+        let mut b = stl_bytes(&Mesh::cube([10.0, 10.0, 10.0]), 12);
+        b.truncate(b.len() - 30);
+        let e = Mesh::from_stl_bytes(&b).unwrap_err().to_string();
+        assert!(e.contains("cut short"), "{e}");
+        let junk: Vec<u8> = (0..5000u32).map(|i| (i.wrapping_mul(2654435761) >> 13) as u8).collect();
+        let e = Mesh::from_stl_bytes(&junk).unwrap_err().to_string();
+        assert!(e.contains("not a readable STL"), "{e}");
+        assert!(Mesh::from_stl_bytes(&[]).is_err());
+    }
+
+    #[test]
+    fn non_finite_triangles_are_left_out() {
+        let mut t = vec![[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]];
+        t.push([[f64::NAN, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]);
+        t.push([[f64::INFINITY, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]);
+        let m = Mesh::from_soup(&t);
+        assert_eq!(m.triangles.len(), 1);
+        assert!(m.vertices.iter().flatten().all(|v| v.is_finite()));
+    }
 
     #[test]
     fn lay_flat_puts_the_big_face_down() {

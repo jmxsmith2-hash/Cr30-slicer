@@ -47,6 +47,9 @@ pub const PAINT_SEAM_MASK: u8 = 12;
 pub const PAINT_FINE: u8 = 16;
 
 /// The paint group (mask) a paint value belongs to.
+
+/// Support standing on the model beyond this, mm³, gets a warning.
+const ON_MODEL_WARN_MM3: f64 = 5.0;
 pub fn paint_mask(tag: u8) -> u8 {
     match tag {
         PAINT_ENFORCE | PAINT_BLOCK => PAINT_SUPPORT_MASK,
@@ -201,6 +204,13 @@ pub fn fit_error(mesh: &Mesh, s: &Settings) -> Option<String> {
             b.max[2], max_h
         ));
     }
+    let size = (0..3).map(|k| b.max[k] - b.min[k]).fold(0.0, f64::max);
+    if size < s.process.line_width {
+        return Some(format!(
+            "is only {size:.2} mm across, smaller than one {:.2} mm line: too small to print. Scale it up.",
+            s.process.line_width
+        ));
+    }
     None
 }
 
@@ -223,6 +233,13 @@ pub fn check_fits(mesh: &Mesh, s: &Settings) -> Vec<String> {
     }
     if b.min[2].abs() > 0.01 {
         w.push("Model is not sitting on the belt.".into());
+    }
+    let thin = (b.max[0] - b.min[0]).min(b.max[1] - b.min[1]);
+    if thin < s.process.line_width && b.max[2] - b.min[2] > s.process.line_width {
+        w.push(format!(
+            "Model is only {thin:.2} mm thick: parts thinner than a {:.2} mm line don't print.",
+            s.process.line_width
+        ));
     }
     let open = mesh.open_edges();
     if open > 0 {
@@ -450,7 +467,16 @@ pub fn slice_plate(plate: &Plate, s: &Settings, progress: Progress) -> Result<Sl
                 .map(|(a, b)| if a.is_empty() { b } else if b.is_empty() { a } else { geom::union(&a, &b) })
                 .collect();
         }
-        support::generate(&all, &ov_all, s, &t)
+        let sup = support::generate(&all, &ov_all, s, &t);
+        if support::volume_on_model(&all, &sup, &t, w) > ON_MODEL_WARN_MM3 {
+            warnings.push(
+                "Some supports stand on the model itself (inside a cavity or on a lower surface). They leave marks \
+                 there and can be hard to get out of a narrow opening: paint a support blocker there if you don't \
+                 need them, or turn the part."
+                    .into(),
+            );
+        }
+        sup
     } else {
         vec![SupportLayer::default(); n]
     };
@@ -821,6 +847,21 @@ mod tests {
                 assert!(a >= real, "stated wave {a} under the real {real:.6}");
             }
         }
+    }
+
+    #[test]
+    fn specks_are_refused_and_needles_warned() {
+        let s = Settings::default();
+        let mut speck = Mesh::cube([0.05, 0.05, 0.05]);
+        speck.place_on_belt(200.0);
+        let e = slice(&speck, &s, &|_, _| {}).err().expect("a speck must be refused");
+        assert!(e.contains("too small to print"), "{e}");
+        let mut needle = Mesh::cube([0.3, 0.3, 20.0]);
+        needle.place_on_belt(200.0);
+        assert!(check_fits(&needle, &s).iter().any(|w| w.contains("thinner than")));
+        let mut wall = Mesh::cube([0.8, 30.0, 20.0]);
+        wall.place_on_belt(200.0);
+        assert!(!check_fits(&wall, &s).iter().any(|w| w.contains("thinner than")));
     }
 
     #[test]
