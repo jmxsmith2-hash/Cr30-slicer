@@ -262,11 +262,32 @@ pub fn slice_plan(m: &MachineMesh, plan: &[LayerPlan]) -> Vec<LayerSlice> {
                 let contours = slice_plane(m, tris, z);
                 let contours: Vec<Contour> =
                     contours.iter().map(|c| geom::simplify_closed(c, geom::RESOLUTION)).collect();
-                geom::from_contours(&contours, FillRule::NonZero)
+                drop_sliver_holes(geom::from_contours(&contours, FillRule::NonZero))
             };
             LayerSlice { z: z - z0, height: plan[i].height, step: plan[i].step, shapes }
         })
         .collect()
+}
+
+/// Holes narrower on average than this (2·area/perimeter, mm) are closed.
+pub const MIN_HOLE_WIDTH: f64 = 0.05;
+
+/// Close holes far too thin to print, like the tip of a cavity that a layer
+/// just grazes. No nozzle can leave such a gap open, and the walls around a
+/// needle-thin hole come out spread apart at its ends, leaving voids.
+fn drop_sliver_holes(mut shapes: Shapes) -> Shapes {
+    for sh in &mut shapes {
+        let mut k = 0;
+        sh.retain(|c| {
+            k += 1;
+            if k == 1 {
+                return true; // the outline
+            }
+            let per = geom::contour_length(c, true);
+            per > 0.0 && 2.0 * geom::signed_area(c).abs() / per >= MIN_HOLE_WIDTH
+        });
+    }
+    shapes
 }
 
 /// Project the triangles tagged `tag` into every layer they pass through,
@@ -455,6 +476,15 @@ fn close_open_chains(mut open: Vec<Vec<Point>>) -> Vec<Contour> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn sliver_holes_are_closed() {
+        let outer = vec![[0.0, 0.0], [20.0, 0.0], [20.0, 10.0], [0.0, 10.0]];
+        let sliver = vec![[9.0, 5.0], [10.0, 5.02], [11.0, 5.0]];
+        let real = vec![[3.0, 3.0], [3.0, 4.0], [4.0, 4.0], [4.0, 3.0]];
+        let out = drop_sliver_holes(vec![vec![outer.clone(), sliver, real.clone()]]);
+        assert_eq!(out, vec![vec![outer, real]]);
+    }
     use super::*;
 
     #[test]

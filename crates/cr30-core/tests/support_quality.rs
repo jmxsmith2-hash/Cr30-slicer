@@ -785,3 +785,84 @@ fn skin_strips_are_filled_along_their_length() {
     let (gap, _) = skin_gaps(&cube, &s);
     assert!(gap < 50.0, "{gap:.1} mm³ unfilled next to the skins (was 66 with zig-zags)");
 }
+
+/// Solid parts are solid: at 100% infill, the vase lying on its side (thin
+/// skin strips and a sliver hole in its slices) and the block with a hole
+/// across the belt (walls exactly 1.5 and 3.5 lines thick around the hole)
+/// once left hundreds of mm³, or 16 mm² on one layer, unfilled.
+#[test]
+fn solid_parts_have_no_big_gaps() {
+    let vase = shapes().into_iter().find(|s| s.0 == "vase on its side").unwrap().1;
+    let mut s = Settings::default();
+    s.process.infill_density = 1.0;
+    for (name, m, max_gap) in [("vase on its side", vase, 40.0), ("hole 6 across", holed_block(24.0, 6.0, 0), 90.0)] {
+        let (gap, _, vol, worst) = coverage(&m, &s);
+        assert!(gap < max_gap, "{name}: {gap:.1} mm³ unfilled of {vol:.0} mm³");
+        let worst = worst.map_or(0.0, |w| w.1);
+        assert!(worst < 6.0, "{name}: {worst:.2} mm² unfilled on its worst layer");
+    }
+}
+
+/// Look into the worst-filled layer of a test shape. SHAPE picks one of
+/// `shapes()` by name ("hole6" for the holed block), D sets infill density
+/// (default 1.0), L forces a layer; SVG=<path> draws the part, plastic,
+/// gaps and toolpaths of that layer.
+#[test]
+#[ignore]
+fn dbg_shape_gaps() {
+    let name = std::env::var("SHAPE").unwrap_or("vase on its side".into());
+    let mut m = if name == "hole6" { holed_block(24.0, 6.0, 0) } else { shapes().into_iter().find(|s| s.0 == name).unwrap().1 };
+    m.place_on_belt(200.0);
+    let mut s = Settings::default();
+    s.process.infill_density = std::env::var("D").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0);
+    let r = pipeline::slice(&m, &s, &|_, _| {}).unwrap();
+    let t = BeltTransform::new(r.gantry_angle);
+    let plan: Vec<LayerPlan> = r.layers.iter().map(|l| LayerPlan { lo: r.z_origin + l.z - l.step * 0.5, step: l.step, height: l.height }).collect();
+    let slices = slice_plan(&MachineMesh::new(&m, &t), &plan);
+    // worst layer
+    let mut best = (0usize, 0.0f64);
+    for (i, (l, sl)) in r.layers.iter().zip(&slices).enumerate() {
+        let a = geom::shapes_area(&open_(&geom::difference(&sl.shapes, &material(&l.paths, |r| !is_support(r))), 0.05));
+        if a > best.1 { best = (i, a); }
+    }
+    let li: usize = std::env::var("L").ok().and_then(|v| v.parse().ok()).unwrap_or(best.0);
+    let part = &slices[li].shapes;
+    let mat = material(&r.layers[li].paths, |r| !is_support(r));
+    let gap = open_(&geom::difference(part, &mat), 0.05);
+    let b = geom::bbox(part);
+    println!("layer {li}: gap {:.2} mm², part X {:.1}..{:.1} Y {:.1}..{:.1}", geom::shapes_area(&gap), b.min[0], b.max[0], b.min[1], b.max[1]);
+    let mut gs: Vec<(f64, geom::Shape)> = gap.iter().map(|g| (geom::shapes_area(&vec![g.clone()]), g.clone())).collect();
+    gs.sort_by(|a, b| b.0.total_cmp(&a.0));
+    for (a, g) in gs.iter().take(8) {
+        let bb = geom::bbox(&vec![g.clone()]);
+        println!("  gap {a:.3} mm² X {:.2}..{:.2} Y {:.2}..{:.2}", bb.min[0], bb.max[0], bb.min[1], bb.max[1]);
+    }
+    let mut roles = std::collections::BTreeMap::new();
+    for p in &r.layers[li].paths { *roles.entry(format!("{:?}", p.role)).or_insert(0) += 1; }
+    println!("roles {roles:?}");
+    for sh in part {
+        for (ci, c) in sh.iter().enumerate().skip(1) {
+            let one: Shapes = vec![vec![c.clone()]];
+            let bb = geom::bbox(&one);
+            let a = geom::signed_area(c).abs();
+            let per = geom::contour_length(c, true);
+            println!("  hole {ci}: area {a:.4} mm², X {:.3}..{:.3} Y {:.3}..{:.3}, mean width {:.4} mm, {} pts", bb.min[0], bb.max[0], bb.min[1], bb.max[1], 2.0 * a / per, c.len());
+        }
+    }
+    let out = std::env::var("SVG").unwrap_or_default();
+    if !out.is_empty() {
+        let sc = 20.0;
+        let mut svg = format!("<svg xmlns='http://www.w3.org/2000/svg' viewBox='{} {} {} {}' width='1400' height='1400'>", (b.min[0] - 1.0) * sc, -(b.max[1] + 1.0) * sc, (b.max[0] - b.min[0] + 2.0) * sc, (b.max[1] - b.min[1] + 2.0) * sc);
+        let poly = |sh: &Shapes, fill: &str| -> String { sh.iter().map(|s| { let d: String = s.iter().map(|c| { let mut d = String::new(); for (k, p) in c.iter().enumerate() { d += &format!("{}{:.2},{:.2} ", if k == 0 { "M" } else { "L" }, p[0] * sc, -p[1] * sc); } d + "Z " }).collect(); format!("<path d='{d}' fill='{fill}' fill-rule='evenodd'/>") }).collect() };
+        svg += &poly(part, "#ddd");
+        svg += &poly(&mat, "rgba(0,0,200,0.35)");
+        svg += &poly(&gap, "red");
+        for pth in &r.layers[li].paths {
+            let col = match pth.role { Role::OuterWall => "black", Role::InnerWall => "#444", Role::SolidInfill | Role::TopSolid => "green", Role::Bridge => "cyan", Role::GapFill => "purple", _ => "orange" };
+            let d: String = pth.points.iter().enumerate().map(|(k, q)| format!("{}{:.2},{:.2} ", if k == 0 { "M" } else { "L" }, q[0] * sc, -q[1] * sc)).collect();
+            svg += &format!("<path d='{d}{}' fill='none' stroke='{col}' stroke-width='1.5'/>", if pth.closed { "Z" } else { "" });
+        }
+        svg += "</svg>";
+        std::fs::write(out, svg).unwrap();
+    }
+}

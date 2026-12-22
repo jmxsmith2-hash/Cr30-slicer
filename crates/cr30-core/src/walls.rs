@@ -48,6 +48,29 @@ struct Ctx<'a> {
     max_ray: f64,
     /// Surroundings of the thin sections; loops elsewhere keep their width.
     near: Option<EdgeGrid>,
+    /// Where each loop's centre line can run: the island shrunk by loop k's
+    /// reach. Loop k exists only inside `inside[k]`.
+    inside: Vec<EdgeGrid>,
+    /// Where infill gets room of its own (thick enough for walls plus 1.5
+    /// lines). Thicker than that but outside it (the offset vanished at
+    /// exactly that thickness), the walls fill it all.
+    opened: EdgeGrid,
+}
+
+/// How many lines share thickness `t` across the part at `mid` (a point
+/// half-way across). Rounding says an even count needs loops reaching the
+/// middle, but exactly where the thickness allows it the offset for that
+/// loop vanishes; the loops that are really there decide, and one line less
+/// (with a centre line) fills the rest. Without this, parts exactly 1.5,
+/// 3.5, 5.5... lines thick got no plastic down the middle.
+fn lines_at(c: &Ctx, mid: Point, t: f64, lo: usize, hi: usize) -> usize {
+    // (A hair below the half-way point, so a thickness of exactly n.5
+    // lines is decided the same way wherever it is measured.)
+    let mut nb = ((t / c.wp.w - 1e-6).round() as usize).clamp(1, hi);
+    if nb % 2 == 0 && !c.inside.get(nb / 2 - 1).is_some_and(|g| g.contains(mid)) {
+        nb -= 1;
+    }
+    nb.clamp(lo, hi)
 }
 
 /// Local thickness across a loop at `p`, measured along the loop normal.
@@ -60,7 +83,10 @@ fn thickness(c: &Ctx, p: Point, u: Point) -> Option<(f64, f64)> {
     let l1 = c.grid.ray_hit(p, [-u[0], -u[1]], c.max_ray)?;
     let t = l0 + l1;
     if t >= c.thick_t {
-        return None;
+        let off = l0 - 0.5 * t;
+        if c.opened.contains([p[0] + u[0] * off, p[1] + u[1] * off]) {
+            return None;
+        }
     }
     Some((l0, t))
 }
@@ -90,7 +116,11 @@ pub fn variable_walls(island: &Shapes, wp: &WallParams) -> Walls {
     // Infill gets its own space only where at least 1.5 lines of it fit.
     let thick_r = wall_total + 0.75 * w;
     let core = geom::offset(island, -thick_r);
-    let opened = geom::offset(&core, thick_r);
+    // Back out to the island, except along sharp tips of the core: there a
+    // mitred offset reaches millimetres past where infill really fits (a
+    // tapered fin got no centre line). Right-angle and blunter corners keep
+    // their exact shape.
+    let opened = geom::offset_clipped(&core, thick_r, std::f64::consts::FRAC_PI_2);
     let inner = geom::offset(&core, 0.75 * w);
     // Where the part is too thin for walls plus infill. Hairline slivers
     // left by polygon round-off are not thin sections.
@@ -103,6 +133,19 @@ pub fn variable_walls(island: &Shapes, wp: &WallParams) -> Walls {
     } else {
         Some(EdgeGrid::new(&geom::offset(&thin_zone, thick_r + w), (w * 4.0).max(1.0)))
     };
+    // Loop k exists where at least 2k+2 lines fit across: T >= (2k+1.5)w,
+    // that is, inside the island shrunk by d_nom + w/4.
+    let d_nom = |k: usize| if k == 0 { wo * 0.5 } else { wo + (k as f64 - 0.5) * w };
+    let mut insides: Vec<Shapes> = Vec::new();
+    for k in 0..n {
+        let a = geom::offset(island, -(d_nom(k) + 0.25 * w));
+        if a.is_empty() {
+            break;
+        }
+        insides.push(a);
+    }
+    let thin = near.is_some();
+    let no_shapes: Shapes = Vec::new();
     let c = Ctx {
         wp,
         n,
@@ -110,15 +153,17 @@ pub fn variable_walls(island: &Shapes, wp: &WallParams) -> Walls {
         thick_t: 2.0 * thick_r,
         max_ray: 2.0 * thick_r + w,
         near,
+        // Only read near thin sections; most islands have none.
+        inside: if thin { insides.iter().map(|a| EdgeGrid::new(a, (w * 2.0).max(0.5))).collect() } else { Vec::new() },
+        opened: EdgeGrid::new(if thin { &opened } else { &no_shapes }, (w * 2.0).max(0.5)),
     };
 
     let mut loops: Vec<Vec<ExtrusionPath>> = Vec::new();
-    for k in 0..n {
-        let d_nom = if k == 0 { wo * 0.5 } else { wo + (k as f64 - 0.5) * w };
+    for (k, shrunk) in insides.iter().enumerate() {
+        let d_nom = d_nom(k);
         let wk = if k == 0 { wo } else { w };
-        // Loop k exists where at least 2k+2 lines fit across: T >= (2k+1.5)w.
         let e = d_nom + 0.25 * w;
-        let centre = geom::offset(&geom::offset(island, -e), e - d_nom);
+        let centre = geom::offset(shrunk, e - d_nom);
         if centre.is_empty() {
             break;
         }
@@ -150,7 +195,7 @@ pub fn variable_walls(island: &Shapes, wp: &WallParams) -> Walls {
     let (thin, centre) = if thin_zone.is_empty() {
         (Vec::new(), Vec::new())
     } else {
-        centre_lines(&c, island, &thin_zone, &opened, thick_r)
+        centre_lines(&c, island, &thin_zone, thick_r)
     };
     Walls { loops, thin, centre, inner }
 }
@@ -198,7 +243,8 @@ fn shape_loop(c: &Ctx, pts: Vec<Point>, hole: bool, k: usize, d_nom: f64, wk: f6
     for j in 0..m {
         let u = wall_side(tangents[j], hole);
         if let Some((l0, t)) = thickness(c, rp[j], u) {
-            let nb = ((t / w).round() as usize).clamp(lo, hi);
+            let off = l0 - 0.5 * t;
+            let nb = lines_at(c, [rp[j][0] + u[0] * off, rp[j][1] + u[1] * off], t, lo, hi);
             let b = (t / nb as f64).clamp(c.wp.min_w, c.wp.max_w);
             let d_new = (k as f64 + 0.5) * b;
             shift[j] = (l0 - d_new).clamp(-0.5 * w, 0.5 * w);
@@ -271,7 +317,6 @@ fn centre_lines(
     c: &Ctx,
     island: &Shapes,
     thin_zone: &Shapes,
-    opened: &Shapes,
     thick_r: f64,
 ) -> (Vec<ExtrusionPath>, Vec<ExtrusionPath>) {
     let wp = c.wp;
@@ -279,10 +324,12 @@ fn centre_lines(
     if !wp.thin_walls && !wp.gap_fill {
         return (Vec::new(), Vec::new());
     }
-    // The medial axis only needs the surroundings of the thin parts; points
-    // influenced by the cut are inside `opened` and get dropped below.
-    let region = geom::intersection(island, &geom::offset(thin_zone, thick_r));
-    let opened_grid = EdgeGrid::new(opened, (w * 2.0).max(0.5));
+    // The medial axis only needs the surroundings of the thin parts. Where
+    // the region is cut off, the axis bends towards the cut's corners for
+    // about half the part's thickness, so cut a full thickness past the thin
+    // part: the bent stretch then lies where infill takes over and is
+    // dropped below.
+    let region = geom::intersection(island, &geom::offset(thin_zone, 2.0 * thick_r + w));
     let sample = (w * 0.2).clamp(0.04, 0.1);
     let hi = 2 * c.n + 1;
 
@@ -305,12 +352,25 @@ fn centre_lines(
             wd.clear();
         };
         let np = line.points.len();
-        for (j, (q, &t)) in line.points.iter().zip(&line.widths).enumerate() {
-            let nb = if t >= c.thick_t || opened_grid.contains(*q) {
-                0
-            } else {
-                ((t / w).round() as usize).clamp(1, hi)
+        for (j, (q, &t_med)) in line.points.iter().zip(&line.widths).enumerate() {
+            // Measure the thickness the way the loops do (rays straight
+            // across), so both sides count the same number of lines where
+            // it is close to a half; the medial axis width is a sampled
+            // estimate. Where the two disagree (forks, ends) keep the latter.
+            let tan = unit([
+                line.points[(j + 1).min(np - 1)][0] - line.points[j.saturating_sub(1)][0],
+                line.points[(j + 1).min(np - 1)][1] - line.points[j.saturating_sub(1)][1],
+            ]);
+            let nrm = [-tan[1], tan[0]];
+            let t = match (c.grid.ray_hit(*q, nrm, c.max_ray), c.grid.ray_hit(*q, [-nrm[0], -nrm[1]], c.max_ray)) {
+                (Some(a), Some(b)) if (a + b - t_med).abs() < 0.1 * t_med => a + b,
+                _ => t_med,
             };
+            // Infill takes over only where it's thick enough *and* inside the
+            // opened region, the same test the loops use: the opened region
+            // alone reaches too far at sharp tips (its offset bevels them).
+            let infill = t >= c.thick_t && c.opened.contains(*q);
+            let nb = if infill { 0 } else { lines_at(c, *q, t, 1, hi) };
             // How fast the thickness changes along the axis. Walls that are
             // nearly parallel change slowly; corners change fast, and an
             // extra line there would only pile up plastic.
@@ -384,6 +444,69 @@ mod tests {
         assert!((a - side * side).abs() < 0.5, "infill area {a}");
     }
 
+    /// Every thickness from half a line to almost eight lines is filled,
+    /// including the exact thicknesses where one more loop starts to fit or
+    /// infill takes over (those once got nothing down the middle).
+    #[test]
+    fn strips_of_every_thickness_are_filled() {
+        for count in [2usize, 3, 4] {
+            let wp = WallParams { count, ..params() };
+            for k in 0..=150 {
+                let t = 0.5 + k as f64 * 0.02;
+                let t = if k % 10 == 5 { (t / 0.225).round() * 0.225 } else { t }; // the exact (2k+1.5)w points too
+                let walls = variable_walls(&rect(0.0, 0.0, 20.0, t), &wp);
+                let cov = (covered(&walls) + geom::shapes_area(&walls.inner)) / (20.0 * t);
+                assert!((cov - 1.0).abs() < 0.1, "{count} walls, {t:.3} mm strip: {:.0}% filled", cov * 100.0);
+            }
+            for t in [0.675, 1.575, 2.475, 3.375] {
+                let walls = variable_walls(&rect(0.0, 0.0, 20.0, t), &wp);
+                let cov = (covered(&walls) + geom::shapes_area(&walls.inner)) / (20.0 * t);
+                assert!((cov - 1.0).abs() < 0.1, "{count} walls, {t:.3} mm strip: {:.0}% filled", cov * 100.0);
+            }
+        }
+    }
+
+    /// Every line drawn at its width, as polygons.
+    fn drawn(walls: &Walls) -> Shapes {
+        let mut quads: Vec<Vec<Point>> = Vec::new();
+        for p in walls.loops.iter().flatten().chain(&walls.thin).chain(&walls.centre) {
+            let n = p.points.len();
+            let segs = if p.closed { n } else { n - 1 };
+            for j in 0..segs {
+                let (a, b) = (p.points[j], p.points[(j + 1) % n]);
+                let d = geom::dist(a, b);
+                if d < 1e-9 {
+                    continue;
+                }
+                let r = p.segment_width(j) * 0.5;
+                let (nx, ny) = (-(b[1] - a[1]) / d * r, (b[0] - a[0]) / d * r);
+                quads.push(vec![[a[0] - nx, a[1] - ny], [b[0] - nx, b[1] - ny], [b[0] + nx, b[1] + ny], [a[0] + nx, a[1] + ny]]);
+                quads.push((0..12).map(|k| {
+                    let t = k as f64 / 12.0 * std::f64::consts::TAU;
+                    [b[0] + r * t.cos(), b[1] + r * t.sin()]
+                }).collect());
+            }
+        }
+        geom::from_contours(&quads, i_overlay::core::fill_rule::FillRule::NonZero)
+    }
+
+    /// A fin tapering from 0.3 to 3.6 mm passes through every thickness:
+    /// no stretch of it may be left without plastic.
+    #[test]
+    fn tapered_fins_have_no_holes() {
+        for count in [1usize, 2, 3, 4] {
+            let fin: Shapes = vec![vec![vec![[0.0, 0.0], [40.0, 0.0], [40.0, 3.6], [0.0, 0.3]]]];
+            let walls = variable_walls(&fin, &WallParams { count, ..params() });
+            let lines = geom::union(&drawn(&walls), &walls.inner);
+            let holes = geom::opening(&geom::difference(&fin, &lines), 0.05);
+            for h in &holes {
+                let a = geom::shapes_area(&vec![h.clone()]);
+                let b = geom::bbox(&vec![h.clone()]);
+                assert!(a < 0.15, "{count} walls: {a:.2} mm² unfilled at x {:.1}..{:.1}", b.min[0], b.max[0]);
+            }
+        }
+    }
+
     #[test]
     fn strips_are_filled_evenly() {
         // Strips of many thicknesses: the lines should cover each one with
@@ -410,6 +533,9 @@ mod tests {
 #[cfg(test)]
 mod debug_tests {
     use super::*;
+
+
+
     /// Prints coverage numbers and draws every line at its real width.
     /// `WALLS_SVG=/path/walls.svg cargo test -p cr30-core walls_picture -- --ignored --nocapture`
     #[test]

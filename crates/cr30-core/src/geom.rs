@@ -91,6 +91,21 @@ pub fn offset(shapes: &Shapes, delta: f64) -> Shapes {
     simplify_shapes(&r, RESOLUTION)
 }
 
+/// [`offset`] whose corners sharper than `min_angle` (radians) are cut off
+/// about `delta` past the corner, as a round join would reach, instead of
+/// mitred far out along a thin tip. Blunter corners stay sharp.
+pub fn offset_clipped(shapes: &Shapes, delta: f64, min_angle: f64) -> Shapes {
+    if shapes.is_empty() {
+        return Vec::new();
+    }
+    if delta.abs() < 1e-9 {
+        return shapes.clone();
+    }
+    let style = OutlineStyle::new(delta).line_join(LineJoin::Miter(min_angle));
+    let r = shapes.outline_custom(&style, opts());
+    simplify_shapes(&r, RESOLUTION)
+}
+
 /// Contour resolution, mm. Same order as other slicers use; far below what a
 /// 0.4 mm nozzle can reproduce.
 pub const RESOLUTION: f64 = 0.0125;

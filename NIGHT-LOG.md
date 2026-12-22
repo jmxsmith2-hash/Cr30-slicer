@@ -299,3 +299,52 @@ for internal gaps that don't show, so I kept 15%.
 - Full test suite passes; 35/35 self-check runs pass.
 - Random sweep seed 303: 100 runs, 0 failures (3 correct "too big" refusals). Seeds
   101 and 202 (240 runs, before this change) were also clean.
+
+## 13:30 UTC: no more empty middles in thin walls
+
+**Problem found:** the variable-width walls left *nothing at all* down the middle of
+any section exactly 1.5, 3.5, 5.5… lines thick (0.68, 1.58, 2.48, 3.38 mm with the
+0.45 mm line). A sweep of strip widths showed 0% filled at 0.68 mm, 53% at 1.58 mm,
+and 70–83% at the others. Two rules disagreed right at those thicknesses: the next
+loop only fits from 1.5 lines up, but the centre line was told "an even number of
+lines fits here, the loops will cover it". So neither printed. This hits ordinary
+thin walls as well as skin strips; it caused the 16 mm² hole next to the 6 mm
+hole in the test block.
+
+**Fixes (walls.rs):**
+- The line count now asks whether the loop that would make it even really exists at
+  that spot, and uses one line less plus a centre line where it doesn't.
+- Loops and centre lines measure thickness the same way (rays straight across), so
+  they agree near the boundaries.
+- Infill takes over only where the part is thick enough *and* inside the infill
+  region. The region's sharp tips are no longer mitred millimetres past where infill
+  fits: a fin tapering from 0.3 to 3.6 mm had a 1.4 mm² hole where loops, centre line
+  and infill all thought another one covered it.
+- The medial axis is cut further out, so its bent end lies inside the infill.
+
+**Also (slice.rs):** sliver holes in a slice under 0.05 mm wide (polygon round-off
+where two faces almost touch) are closed. One 0.02 mm-wide "hole" in the vase on its
+side made the walls loop around it and left 9 mm² empty.
+
+| at 100% infill | before | after |
+|---|---|---|
+| vase on its side, gaps (mm³) | 253 | 10 |
+| vase with cone roof | 235 | 126 |
+| block with 6 mm hole | 59 | 56 |
+| …its worst layer (mm²) | 16.3 | 3.3 |
+| cone on its tip | 49 | 46 |
+| other test shapes | same | same |
+
+Plastic outside the part is unchanged (within 0.5 mm³). Print times change by
+seconds.
+
+**Cost:** torus and long parts slice at the same speed; the sphere is ~70 ms slower
+(its skin strips are all thin sections).
+
+**Checks:**
+- New tests: `strips_of_every_thickness_are_filled` (every thickness 0.5–3.5 mm in
+  0.02 mm steps, plus the exact boundaries, for 2–4 walls), `tapered_fins_have_no_holes`
+  (1–4 walls), `sliver_holes_are_closed`, and `solid_parts_have_no_big_gaps`
+  (whole-model; fails on the old code with 253 mm³).
+- Full test suite passes; 35/35 self-check runs pass.
+- Random sweep seed 404: 100 runs, 0 failures (8 correct "too big" refusals).
