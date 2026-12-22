@@ -388,3 +388,34 @@ the plastic outside it. Slicing speed and print times are unchanged (seconds).
 - Random sweep seed 505: 100 runs, 0 failures (3 correct "too big" refusals).
 - Windows zip in `dist/` rebuilt at 13:30 with the earlier fixes; it will be rebuilt
   again at the end.
+
+## 14:40 UTC: gap fill beside solid infill
+
+**Problem found:** where a curved wall runs nearly parallel to the 45° solid infill
+lines, a sliver is left between the last line and the wall: too thin for another
+line, too thick to leave empty. On a sphere at 100% infill these slivers were most
+of the remaining 92 mm³ of gaps.
+
+**Fix (layers.rs, geom.rs):** after the straight lines are laid, the slicer works out
+what they don't cover (a new `geom::stroke` gives the area each line really covers)
+and fills any sliver wider than ~0.2 lines with a single line of its own, varying
+in width to match (the same centre-line generator the thin walls use). Sparse infill
+is left alone; its open space is on purpose.
+
+| at 100% infill, gaps (mm³) | before | after |
+|---|---|---|
+| sphere | 92 | 37 |
+| cylinder along the belt | 118 | 56 |
+| cone on its tip | 46 | 27 |
+| vase with cone roof | 111 | 69 |
+| vase on a foot | 121 | 74 |
+| boxes, holed block, T | same | same |
+
+Worst single layers roughly halve too (sphere 5.3 → 2.0 mm²). Plastic outside the
+part is unchanged (within 0.4 mm³). Slicing speed and print times are unchanged.
+At normal infill, skin gaps on the cone-roof vase drop 98 → 67 mm³; the rest stay
+about the same.
+
+**Checks:** full test suite passes (the sphere is now in `solid_parts_have_no_big_gaps`,
+limit 60 mm³); 35/35 self-check runs pass; random sweep seed 606: 100 runs, 0 failures
+(8 correct "too big" refusals).

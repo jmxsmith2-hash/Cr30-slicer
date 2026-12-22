@@ -9,7 +9,8 @@ use i_overlay::core::overlay_rule::OverlayRule;
 use i_overlay::float::overlay::OverlayOptions;
 use i_overlay::float::simplify::SimplifyShape;
 use i_overlay::mesh::float::outline::offset::OutlineOffset;
-use i_overlay::mesh::float::style::{LineJoin, OutlineStyle};
+use i_overlay::mesh::float::stroke::offset::StrokeOffset;
+use i_overlay::mesh::float::style::{LineCap, LineJoin, OutlineStyle, StrokeStyle};
 
 pub type Point = [f64; 2];
 pub type Contour = Vec<Point>;
@@ -94,6 +95,22 @@ pub fn offset(shapes: &Shapes, delta: f64) -> Shapes {
     let style = OutlineStyle::new(delta).line_join(LineJoin::Miter(1.5));
     let r = shapes.outline_custom(&style, opts());
     simplify_shapes(&r, RESOLUTION)
+}
+
+/// The area covered by open polylines drawn `width` wide with round ends.
+pub fn stroke(lines: &[Vec<Point>], width: f64) -> Shapes {
+    let lines: Vec<&Vec<Point>> = lines.iter().filter(|l| l.len() >= 2).collect();
+    if lines.is_empty() || width <= 0.0 {
+        return Vec::new();
+    }
+    let r = width * 0.5;
+    let angle = (2.0 * (1.0 - RESOLUTION / r).clamp(-1.0, 1.0).acos()).max(0.1);
+    let style = StrokeStyle::new(width)
+        .start_cap(LineCap::Round(angle))
+        .end_cap(LineCap::Round(angle))
+        .line_join(LineJoin::Round(angle));
+    let paths: Vec<Vec<Point>> = lines.into_iter().cloned().collect();
+    paths.stroke(style, false)
 }
 
 /// Contour resolution, mm. Same order as other slicers use; far below what a

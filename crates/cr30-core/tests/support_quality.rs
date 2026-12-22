@@ -789,13 +789,18 @@ fn skin_strips_are_filled_along_their_length() {
 /// Solid parts are solid: at 100% infill, the vase lying on its side (thin
 /// skin strips and a sliver hole in its slices) and the block with a hole
 /// across the belt (walls exactly 1.5 and 3.5 lines thick around the hole)
-/// once left hundreds of mm³, or 16 mm² on one layer, unfilled.
+/// once left hundreds of mm³, or 16 mm² on one layer, unfilled; the sphere
+/// left 92 mm³ in slivers where straight lines meet its curved walls.
 #[test]
 fn solid_parts_have_no_big_gaps() {
-    let vase = shapes().into_iter().find(|s| s.0 == "vase on its side").unwrap().1;
+    let get = |n: &str| shapes().into_iter().find(|s| s.0 == n).unwrap().1;
     let mut s = Settings::default();
     s.process.infill_density = 1.0;
-    for (name, m, max_gap) in [("vase on its side", vase, 40.0), ("hole 6 across", holed_block(24.0, 6.0, 0), 90.0)] {
+    for (name, m, max_gap) in [
+        ("vase on its side", get("vase on its side"), 40.0),
+        ("hole 6 across", holed_block(24.0, 6.0, 0), 90.0),
+        ("sphere r15", get("sphere r15"), 60.0),
+    ] {
         let (gap, _, vol, worst) = coverage(&m, &s);
         assert!(gap < max_gap, "{name}: {gap:.1} mm³ unfilled of {vol:.0} mm³");
         let worst = worst.map_or(0.0, |w| w.1);

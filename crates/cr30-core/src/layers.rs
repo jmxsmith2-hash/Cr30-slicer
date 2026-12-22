@@ -402,7 +402,39 @@ fn solid_fill(region: &Shapes, role: Role, angle: f64, spacing: f64, w: f64, p: 
         let rest = geom::offset(&wl.inner, -spacing * 0.5 + p.infill_wall_overlap * w);
         wide.extend(rest);
     }
-    for l in infill::rectilinear(&wide, angle, spacing, true) {
+    let lines = infill::rectilinear(&wide, angle, spacing, true);
+    // Where the boundary runs nearly parallel to the lines, a sliver is left
+    // between the last line and the wall: too thin for another line, too
+    // thick to leave empty. Fill those with lines of their own width.
+    if !lines.is_empty() {
+        let plastic = geom::offset(&wide, spacing * 0.5);
+        let left = geom::opening(&geom::difference(&plastic, &geom::stroke(&lines, spacing)), spacing * 0.2);
+        for sh in left {
+            let one = vec![sh];
+            if geom::shapes_area(&one) < spacing * spacing {
+                continue;
+            }
+            let wl = walls::variable_walls(
+                &one,
+                &walls::WallParams {
+                    count: 1,
+                    w: spacing,
+                    wo: spacing,
+                    min_w: p.min_line_width.max(0.05),
+                    max_w: w * p.max_line_width_factor.max(1.0),
+                    thin_walls: true,
+                    gap_fill: true,
+                    initial,
+                },
+            );
+            for mut e in wl.thin.into_iter().chain(wl.centre) {
+                e.role = role;
+                e.initial = initial;
+                out.push(e);
+            }
+        }
+    }
+    for l in lines {
         let mut e = ExtrusionPath::new(role, l, false, w);
         e.initial = initial;
         out.push(e);
