@@ -48,6 +48,8 @@ works in belt space from the start:
 - **Multiple objects, each with its own settings.** Put several models on the belt,
   arrange them automatically, and override walls, top/bottom layers, infill, supports,
   seam and ironing per object.
+- **Opens STL (binary or text), OBJ and 3MF models,** and repairs common faults (holes,
+  flipped faces, stray bits) on the way in.
 - **3MF projects.** Save the plate (every object, its placement, its settings and its
   paint) plus your profile into one `.3mf`, and open it again later. Other slicers can
   open the models too.
@@ -238,7 +240,7 @@ turns the motors off. Belt moves run at 5 mm/s, the stock limit.
 
 ## Using the app
 
-1. **Prepare.** Open a model or a project (or drag STL, 3MF or G-code files onto the
+1. **Prepare.** Open a model or a project (or drag STL, OBJ, 3MF or G-code files onto the
    window), or try the sample bar. New models go on the belt behind the ones already
    there; **Arrange** packs them across and along the belt.
 2. Click an object to select it. Move, rotate (long parts should lie along the belt; use

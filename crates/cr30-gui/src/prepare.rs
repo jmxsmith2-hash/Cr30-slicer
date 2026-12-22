@@ -943,7 +943,7 @@ impl App {
                 theme::logo(ui, 56.0);
                 ui.add_space(10.0);
                 ui.label(sb("Start a new print").size(28.0).color(Color32::WHITE));
-                ui.label(RichText::new("Open a model, or drop STL, 3MF and G-code files anywhere in this window.").color(theme::MUTED));
+                ui.label(RichText::new("Open a model, or drop STL, 3MF, OBJ and G-code files anywhere in this window.").color(theme::MUTED));
                 ui.add_space(22.0);
             });
             ui.horizontal(|ui| {
@@ -954,7 +954,7 @@ impl App {
                         ui.spacing_mut().item_spacing.x = 10.0;
                         let cw = (w - 30.0) / 4.0;
                         let cards = [
-                            ("Open a model", "STL or 3MF project", true),
+                            ("Open a model", "STL, OBJ or 3MF project", true),
                             ("Preview G-code", "From any slicer", false),
                             ("Calibrate", "Five quick tests", false),
                             ("Try a sample", "A 250 mm bar", false),

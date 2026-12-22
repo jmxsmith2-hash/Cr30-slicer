@@ -422,9 +422,9 @@ impl App {
     pub(crate) fn open_dialog(&mut self, replace: bool) {
         let mut d = rfd::FileDialog::new();
         d = if replace {
-            d.add_filter("Models, projects and G-code", &["stl", "STL", "3mf", "3MF", "gcode", "GCODE", "gco"])
+            d.add_filter("Models, projects and G-code", &["stl", "STL", "3mf", "3MF", "obj", "OBJ", "gcode", "GCODE", "gco"])
         } else {
-            d.add_filter("3D models", &["stl", "STL", "3mf", "3MF"])
+            d.add_filter("3D models", &["stl", "STL", "3mf", "3MF", "obj", "OBJ"])
         };
         if let Some(p) = d.pick_files() {
             self.open_files(p, replace);

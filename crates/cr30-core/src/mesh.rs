@@ -1,4 +1,4 @@
-//! Triangle meshes: loading STL / 3MF, welding and transforms.
+//! Triangle meshes: loading STL / 3MF / OBJ, welding and transforms.
 //!
 //! World coordinates: X across the belt, Y along the belt (direction parts
 //! travel away from the nozzle), Z up from the belt surface.
@@ -73,8 +73,80 @@ impl Mesh {
         match ext.as_str() {
             "stl" => Self::from_stl_bytes(&data),
             "3mf" => Self::from_3mf_bytes(&data),
-            other => Err(MeshError::Unsupported(other.to_string())),
+            "obj" => Self::from_obj_bytes(&data),
+            other => Err(MeshError::Unsupported(format!(
+                "\"{other}\" (open an STL, 3MF or OBJ file)"
+            ))),
         }
+    }
+
+    /// Wavefront OBJ: `v` vertices and `f` faces (indices may carry texture
+    /// and normal parts, `7/1/3`, and may count back from the end, `-1`).
+    /// Faces with more than three corners are split into a fan. Units are
+    /// taken as millimetres; everything else (normals, materials, groups)
+    /// is ignored.
+    pub fn from_obj_bytes(data: &[u8]) -> Result<Mesh, MeshError> {
+        let text = String::from_utf8_lossy(data);
+        let mut verts: Vec<[f64; 3]> = Vec::new();
+        let mut tris: Vec<[[f64; 3]; 3]> = Vec::new();
+        let mut faces: Vec<(usize, Vec<i64>)> = Vec::new();
+        let mut pending = String::new();
+        for (n, raw) in text.lines().enumerate() {
+            // A trailing backslash continues the statement on the next line.
+            if let Some(head) = raw.strip_suffix('\\') {
+                pending.push_str(head);
+                pending.push(' ');
+                continue;
+            }
+            pending.push_str(raw);
+            let line = std::mem::take(&mut pending);
+            let line = line.split('#').next().unwrap_or("");
+            let mut it = line.split_whitespace();
+            match it.next() {
+                Some("v") => {
+                    let c: Vec<f64> = it.take(3).map(|t| t.parse().unwrap_or(f64::NAN)).collect();
+                    if c.len() < 3 || c.iter().any(|v| v.is_nan()) {
+                        return Err(MeshError::Invalid(format!("OBJ line {}: a vertex needs three numbers", n + 1)));
+                    }
+                    verts.push([c[0], c[1], c[2]]);
+                }
+                Some("f") | Some("fo") => {
+                    let mut idx = Vec::new();
+                    for t in it {
+                        let first = t.split('/').next().unwrap_or("");
+                        let i: i64 = first.parse().map_err(|_| {
+                            MeshError::Invalid(format!("OBJ line {}: \"{t}\" is not a vertex number", n + 1))
+                        })?;
+                        // Negative numbers count back from the vertices read so far.
+                        let i = if i < 0 { verts.len() as i64 + i } else { i - 1 };
+                        idx.push(i);
+                    }
+                    if idx.len() >= 3 {
+                        faces.push((n + 1, idx));
+                    }
+                }
+                _ => {}
+            }
+        }
+        for (line, idx) in &faces {
+            let get = |i: i64| {
+                usize::try_from(i).ok().and_then(|i| verts.get(i).copied()).ok_or_else(|| {
+                    MeshError::Invalid(format!(
+                        "OBJ line {line}: a face uses vertex {} but the file has {}",
+                        i + 1,
+                        verts.len()
+                    ))
+                })
+            };
+            let a = get(idx[0])?;
+            for k in 1..idx.len() - 1 {
+                tris.push([a, get(idx[k])?, get(idx[k + 1])?]);
+            }
+        }
+        if tris.is_empty() {
+            return Err(MeshError::Invalid("the OBJ file has no faces (only points or lines?)".into()));
+        }
+        Ok(Mesh::from_soup(&tris))
     }
 
     pub fn from_stl_bytes(data: &[u8]) -> Result<Mesh, MeshError> {
@@ -630,6 +702,26 @@ mod tests {
             b.extend([0u8; 2]);
         }
         b
+    }
+
+    #[test]
+    fn obj_files_load() {
+        // A 10 mm cube as quads, with texture/normal indices, a comment, a
+        // continued line and the last face written with negative indices.
+        let obj = "# cube\nv 0 0 0\nv 10 0 0\nv 10 10 0\nv 0 10 0\nv 0 0 10\nv 10 0 10\nv 10 10 10\nv 0 10 10\n\
+                   vt 0 0\nvn 0 0 1\ng box\nusemtl red\n\
+                   f 1/1/1 4/1/1 3/1/1 2/1/1\nf 5//1 6//1 7//1 8//1\nf 1 2 6 5\nf 2 3 \\\n 7 6\nf 3 4 8 7\nf -4 -8 -5 -1\n";
+        let m = Mesh::from_obj_bytes(obj.as_bytes()).unwrap();
+        assert_eq!(m.triangles.len(), 12);
+        assert_eq!(m.vertices.len(), 8);
+        assert_eq!(m.open_edges(), 0);
+        let b = m.bounds();
+        assert_eq!(b.size(), [10.0, 10.0, 10.0]);
+        // Faces that point past the vertices, or no faces at all, are errors.
+        let bad = Mesh::from_obj_bytes(b"v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 9\n").unwrap_err().to_string();
+        assert!(bad.contains("line 4") && bad.contains("vertex 9"), "{bad}");
+        assert!(Mesh::from_obj_bytes(b"v 0 0 0\nl 1 1\n").is_err());
+        assert!(Mesh::from_obj_bytes(b"v 0 0 0\nf a b c\n").is_err());
     }
 
     #[test]

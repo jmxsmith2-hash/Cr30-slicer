@@ -9,7 +9,7 @@ const HELP: &str = "\
 cr30-slice: belt-native slicer for the Creality CR-30
 
 USAGE:
-  cr30-slice <model.stl|model.3mf> [more models...] [options]
+  cr30-slice <model.stl|model.obj|model.3mf> [more models...] [options]
 
   Several models are arranged on the belt together. A 3MF project saved by
   CR30 Slicer keeps its placement, per-object settings, paint and profile.

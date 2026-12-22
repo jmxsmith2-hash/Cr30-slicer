@@ -419,3 +419,14 @@ about the same.
 **Checks:** full test suite passes (the sphere is now in `solid_parts_have_no_big_gaps`,
 limit 60 mm³); 35/35 self-check runs pass; random sweep seed 606: 100 runs, 0 failures
 (8 correct "too big" refusals).
+
+## 15:05 UTC: OBJ models open
+
+Many models on Printables and Thingiverse come as OBJ, so the slicer now opens them
+alongside STL and 3MF: in the app (Open dialog, drag and drop) and on the command line.
+It reads vertices and faces in all four index styles (`7`, `7/1`, `7//3`, `7/1/3`),
+negative (counted-back) indices, faces with more than three corners, and continued
+lines. Normals, textures, materials and groups are ignored. Units are millimetres.
+A face that points past the vertices gives an error naming the line; a file with only
+points or lines says so. A 30 mm sphere written as an OBJ of quads slices and passes
+the self-check. New test: `obj_files_load`. Full suite passes.
