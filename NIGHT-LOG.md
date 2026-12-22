@@ -158,3 +158,48 @@ Nothing crashed. Fixed:
 Tests: `stl_with_a_wrong_count_loads_by_its_size`,
 `cut_short_and_garbage_stl_files_say_so`, `non_finite_triangles_are_left_out`,
 `specks_are_refused_and_needles_warned`.
+
+## 08:30 UTC: support in small holes, two CLI bugs, Windows build
+
+**Windows build:** cross-compiles cleanly with everything so far (GUI and CLI). Since
+`[skip ci]` keeps GitHub from building it, I checked it here.
+
+**Supports inside small holes.** A new test block (24 mm, round hole through it)
+shows the level-underside rule puts support inside holes that run *across* the belt,
+even small ones:
+
+| hole across the belt | 3 mm | 6 mm | 10 mm | 16 mm |
+|---|---|---|---|---|
+| grid support (mm of filament) | 33 | 110 | 220 | 480 |
+| tree support (mm of filament) | 66 | 135 | 317 | 533 |
+
+Inside a bolt hole that's very hard to clear, and other slicers bridge holes that
+small. Holes running *along* the belt only get support from about 10 mm.
+
+**Decision (safe default):** I didn't change the PC session's policy, since level
+undersides really did print in the air on a real print. Instead there's a new setting,
+**"No support in gaps up to"** (`support_skip_gap`, CLI `--skip-gap <mm>`), **off by
+default**.
+
+- How it works: from points round each overhang island, it looks straight down in
+  the world. If the model is met within that distance under at least 80% of them,
+  the island gets no support. Gaps down to the belt always keep theirs.
+- At 7 mm: 3 and 6 mm holes get no support. Their ceilings sag a little (4.5 and
+  9 mm³ by the strict measure, normal for holes that size).
+- 10 and 16 mm holes keep most of their support.
+- Sphere, T, both vases and the vase on a foot are unchanged.
+- **Recommendation:** try 5–7 mm for parts with bolt holes.
+- Added to the app (Supports section, with a note), the profiles, the README and the
+  CLI. Test: `small_holes_can_skip_support`.
+
+**CLI bug fixed: option order mattered.** `--preset` and `-c` replaced the settings
+when they were read, so `part.stl --supports --preset speed` silently dropped the
+supports. A CR30 project's saved profile was applied after every option too, so
+`plate.3mf --supports` or `--walls 5` was ignored. Now the base settings are picked
+first (the project's profile, then `-c`, then `--preset`), and every other option is
+applied on top, whatever the order. An unknown preset is now an error instead of
+silently meaning "standard". New test file `crates/cr30-cli/tests/cli.rs` runs the
+real binary: option order, options on top of a project, and a bad preset.
+
+Also: the app's support note now says supports can stand on the model's floor
+inside a cavity.

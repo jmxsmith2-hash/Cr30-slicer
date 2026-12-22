@@ -104,6 +104,69 @@ pub fn overhangs(slices: &[LayerSlice], s: &Settings, t: &BeltTransform) -> Vec<
         .collect()
 }
 
+/// Leave out overhangs that the model sits close beneath: the ceiling of a
+/// hole, a short gap. Looking straight down in the world from points of
+/// each overhang island, if the model is met within `max_gap` mm from every
+/// one of them, the island gets no support. Gaps down to the belt keep theirs.
+pub fn skip_short_gaps(slices: &[LayerSlice], ov: Vec<Shapes>, t: &BeltTransform, max_gap: f64) -> Vec<Shapes> {
+    if max_gap <= 0.0 {
+        return ov;
+    }
+    let layer_at = |z: f64| -> Option<usize> {
+        let k = slices.partition_point(|l| l.z < z);
+        [k.wrapping_sub(1), k]
+            .into_iter()
+            .filter(|&i| i < slices.len())
+            .min_by(|&a, &b| (slices[a].z - z).abs().total_cmp(&(slices[b].z - z).abs()))
+            .filter(|&i| (slices[i].z - z).abs() <= slices[i].step)
+    };
+    // Is the model within `max_gap` straight below this point of layer `i`?
+    let short = |i: usize, q: geom::Point| -> bool {
+        let top = t.machine_to_world([q[0], q[1], slices[i].z]);
+        let mut h = 0.8;
+        while h <= max_gap {
+            let p = [top[0], top[1], top[2] - h];
+            if p[2] <= 0.0 {
+                return false;
+            }
+            let m = t.world_to_machine(p);
+            if let Some(j) = layer_at(m[2]) {
+                let y = m[1] - t.normal_shift_dz(m[2] - slices[j].z);
+                if geom::point_in_shapes(&slices[j].shapes, [m[0], y]) {
+                    return true;
+                }
+            }
+            h += 0.25;
+        }
+        false
+    };
+    ov.into_par_iter()
+        .enumerate()
+        .map(|(i, o)| {
+            o.into_iter()
+                .filter(|sh| {
+                    // samples about every millimetre round the outline
+                    let mut pts: Vec<geom::Point> = Vec::new();
+                    for c in sh {
+                        for k in 0..c.len() {
+                            let (a, b) = (c[k], c[(k + 1) % c.len()]);
+                            let n = geom::dist(a, b).ceil().max(1.0) as usize;
+                            pts.extend((0..n).map(|j| {
+                                let f = j as f64 / n as f64;
+                                [a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f]
+                            }));
+                        }
+                    }
+                    // Points on the part's own side faces see only its edge
+                    // below them, so most points, not all, decide.
+                    let n_short = pts.iter().filter(|&&q| short(i, q)).count();
+                    (n_short as f64) < pts.len() as f64 * 0.8
+                })
+                .collect()
+        })
+        .collect()
+}
+
 /// Combine automatic overhangs with painted enforcers and blockers.
 /// `auto` is false when automatic supports are off for the object: then only
 /// enforced areas get support.

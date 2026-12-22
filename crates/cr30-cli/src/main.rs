@@ -23,6 +23,8 @@ OPTIONS:
   --walls <n>              Wall count
   --supports               Enable belt supports
   --tree                   Tree supports (implies --supports)
+  --skip-gap <mm>          No support in hole ceilings and gaps up to this
+                           high above the model (e.g. 6 for bolt holes)
   --adaptive               Adaptive layer height
   --arcs                   Arc fitting (G2/G3); Klipper needs [gcode_arcs]
   --material <name>        pla | silk | petg | tpu | abs | asa
@@ -55,6 +57,33 @@ fn main() {
     }
 }
 
+/// Settings before the command-line options: a CR30 project's own profile
+/// (when it is the only input), else the -c file, else the defaults; then
+/// the preset's process settings.
+fn base_settings(inputs: &[PathBuf], config: Option<&str>, preset: Option<&str>) -> Result<Settings, String> {
+    let mut s = Settings::default();
+    if let Some(p) = config {
+        let t = std::fs::read_to_string(p).map_err(|e| format!("{p}: {e}"))?;
+        s = Settings::from_toml(&t).map_err(|e| format!("{p}: {e}"))?;
+    } else if let [only] = inputs {
+        if only.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("3mf")) {
+            let data = std::fs::read(only).map_err(|e| format!("{}: {e}", only.display()))?;
+            if let Some(ps) = cr30_core::project::load_3mf(&data).ok().and_then(|p| p.settings) {
+                s = ps;
+            }
+        }
+    }
+    if let Some(v) = preset {
+        s.process = match v {
+            "detail" => ProcessSettings::detail(),
+            "speed" => ProcessSettings::speed(),
+            "standard" => ProcessSettings::default(),
+            other => return Err(format!("unknown preset {other}: use detail, standard or speed")),
+        };
+    }
+    Ok(s)
+}
+
 fn run() -> Result<(), String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() || args.iter().any(|a| a == "-h" || a == "--help") {
@@ -70,27 +99,32 @@ fn run() -> Result<(), String> {
     let mut calibrate: Option<cr30_core::calibration::CalibrationKind> = None;
     let mut wavy_test = false;
     let mut repair = true;
-    let mut i = 0;
     let next = |i: &mut usize| -> Result<String, String> {
         *i += 1;
         args.get(*i).cloned().ok_or_else(|| format!("missing value for {}", args[*i - 1]))
     };
+    // Two passes. The first finds the inputs, -c and --preset; the base
+    // settings come from those (a project's own profile, then -c, then the
+    // preset), and the second pass applies every other option on top, so
+    // their order on the command line doesn't matter.
+    let (mut config, mut preset): (Option<String>, Option<String>) = (None, None);
+    for pass in 0..2 {
+    if pass == 1 {
+        settings = base_settings(&inputs, config.as_deref(), preset.as_deref())?;
+        inputs.clear();
+        rotations.clear();
+    }
+    let mut i = 0;
     while i < args.len() {
         let a = args[i].as_str();
         match a {
             "-o" | "--output" => output = Some(next(&mut i)?.into()),
-            "-c" | "--config" => {
-                let p = next(&mut i)?;
-                let t = std::fs::read_to_string(&p).map_err(|e| format!("{p}: {e}"))?;
-                settings = Settings::from_toml(&t).map_err(|e| format!("{p}: {e}"))?;
+            "-c" | "--config" => config = Some(next(&mut i)?),
+            "--preset" => preset = Some(next(&mut i)?),
+            "--check" | "--inspect" if pass == 0 => {
+                next(&mut i)?;
             }
-            "--preset" => {
-                settings.process = match next(&mut i)?.as_str() {
-                    "detail" => ProcessSettings::detail(),
-                    "speed" => ProcessSettings::speed(),
-                    _ => ProcessSettings::default(),
-                }
-            }
+            "--dump-config" if pass == 0 => {}
             "--layer" => settings.process.layer_height = parse(&next(&mut i)?)?,
             "--infill" => settings.process.infill_density = parse::<f64>(&next(&mut i)?)? / 100.0,
             "--walls" => settings.process.wall_count = parse(&next(&mut i)?)?,
@@ -116,6 +150,7 @@ fn run() -> Result<(), String> {
                 .for_extruder(settings.printer.bowden);
             }
             "--copies" => settings.process.copies = parse(&next(&mut i)?)?,
+            "--skip-gap" => settings.process.support_skip_gap = parse(&next(&mut i)?)?,
             "--scale" => scale = parse(&next(&mut i)?)?,
             "--rotate" => {
                 let v = next(&mut i)?;
@@ -196,6 +231,7 @@ fn run() -> Result<(), String> {
         }
         i += 1;
     }
+    }
     let job = if wavy_test {
         Some((cr30_core::calibration::wavy_test(&settings), "wavy-infill-test".to_string()))
     } else {
@@ -226,14 +262,10 @@ fn run() -> Result<(), String> {
         if is_3mf {
             let data = std::fs::read(input).map_err(|e| format!("{}: {e}", input.display()))?;
             let proj = cr30_core::project::load_3mf(&data).map_err(|e| format!("{}: {e}", input.display()))?;
-            match proj.settings {
-                // A CR30 project: keep its placement and (unless -c was given) its profile.
-                Some(ps) if inputs.len() == 1 => {
-                    if !args.iter().any(|a| a == "-c" || a == "--config") {
-                        settings = ps;
-                    }
-                }
-                _ => placed = false,
+            // A CR30 project keeps its placement; its profile is already the
+            // base the options were applied to.
+            if proj.settings.is_none() || inputs.len() != 1 {
+                placed = false;
             }
             plate.objects.extend(proj.plate.objects);
         } else {

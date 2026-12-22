@@ -132,6 +132,7 @@ support_density = 0.18
 support_xy_gap = 0.6
 support_interface_layers = 2
 support_min_area = 1.0
+support_skip_gap = 0.0
 tree_tip_diameter = 2.0
 tree_max_diameter = 12.0
 tree_branch_angle = 40.0

@@ -744,13 +744,17 @@ impl App {
             f.pct(ui, "Support density", &mut p.support_density, 5.0..=100.0, "%");
             f.num(ui, "Support XY distance", &mut p.support_xy_gap, 0.1..=3.0, 0.05, "mm");
             f.int(ui, "Interface layers", &mut p.support_interface_layers, 0..=10);
+            f.num(ui, "No support in gaps up to", &mut p.support_skip_gap, 0.0..=20.0, 0.5, "mm");
+            if p.support_skip_gap > 0.0 {
+                f.note(ui, "Hole ceilings and gaps this close above the model print without support: it would stand inside them and be hard to get out. 5-7 mm suits bolt holes.");
+            }
             if p.support_style == SupportStyle::Tree {
                 f.num(ui, "Branch tip diameter", &mut p.tree_tip_diameter, 0.4..=5.0, 0.1, "mm");
                 f.num(ui, "Max trunk diameter", &mut p.tree_max_diameter, 1.0..=30.0, 0.5, "mm");
                 f.num(ui, "Max branch lean", &mut p.tree_branch_angle, 0.0..=70.0, 1.0, "°");
                 f.num(ui, "Tip spacing", &mut p.tree_tip_spacing, 1.0..=10.0, 0.1, "mm");
             }
-            f.note(ui, "Supports drop straight onto the belt and print before the part reaches them.");
+            f.note(ui, "Supports stand straight up from the belt (or from the model's floor inside a cavity), and print before the part reaches them.");
         });
         f.section(ui, "Belt grip", false, |ui, f| {
             let p = &mut s.process;

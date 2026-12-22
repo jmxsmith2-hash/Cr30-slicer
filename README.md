@@ -26,6 +26,10 @@ works in belt space from the start:
     single posts that sway. Less plastic than grid, smaller scars.
   - Every support stands on a **foot**: a pad on the belt reaching 3 mm round it. A bare
     post meets the belt in a spot a few lines wide and gets knocked over.
+  - **No support in gaps up to** (off by default): hole ceilings and gaps that close
+    above the model print without support, which would stand inside them and be
+    hard to get out. 5–7 mm suits bolt holes; ledges standing on the belt and tall
+    cavity roofs keep their support. A warning says when support stands on the model.
   - Every support line lands on the layer below; anything that wouldn't is trimmed.
     The tests check this, and check that each support stands on the belt by itself,
     with at least 4 mm² of belt per mm of height, not counting the sheet under the part.

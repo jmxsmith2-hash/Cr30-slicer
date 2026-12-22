@@ -571,3 +571,89 @@ fn warns_about_supports_on_the_model() {
         }
     }
 }
+
+
+/// A `size` mm block with a round hole of diameter `d` through it, along the
+/// world axis `axis` (0 across the belt, 1 along it, 2 up).
+pub fn holed_block(size: f64, d: f64, axis: usize) -> Mesh {
+    let n = 64;
+    let h = size * 0.5;
+    let ring = |k: usize| -> ([f64; 2], [f64; 2]) {
+        let a = k as f64 / n as f64 * std::f64::consts::TAU;
+        let (c, s) = (a.cos(), a.sin());
+        let m = c.abs().max(s.abs());
+        ([h * c / m, h * s / m], [d * 0.5 * c, d * 0.5 * s])
+    };
+    let p3 = |q: [f64; 2], z: f64| -> [f64; 3] { [q[0] + h, q[1] + h, z] };
+    let mut tris: Vec<Tri> = Vec::new();
+    for k in 0..n {
+        let ((o0, i0), (o1, i1)) = (ring(k), ring((k + 1) % n));
+        // outer wall, hole wall, both caps
+        tris.push([p3(o0, 0.0), p3(o1, 0.0), p3(o1, size)]);
+        tris.push([p3(o0, 0.0), p3(o1, size), p3(o0, size)]);
+        tris.push([p3(i0, 0.0), p3(i1, size), p3(i1, 0.0)]);
+        tris.push([p3(i0, 0.0), p3(i0, size), p3(i1, size)]);
+        tris.push([p3(o0, 0.0), p3(i1, 0.0), p3(o1, 0.0)]);
+        tris.push([p3(o0, 0.0), p3(i0, 0.0), p3(i1, 0.0)]);
+        tris.push([p3(o0, size), p3(o1, size), p3(i1, size)]);
+        tris.push([p3(o0, size), p3(i1, size), p3(i0, size)]);
+    }
+    let mut m = mesh_of(&tris);
+    match axis {
+        0 => m.rotate(1, 90.0),
+        1 => m.rotate(0, 90.0),
+        _ => {}
+    }
+    m
+}
+
+#[test]
+#[ignore]
+fn hole_table() {
+    for axis in [0usize, 1] {
+        for d in [3.0, 6.0, 10.0, 16.0] {
+            let m = holed_block(24.0, d, axis);
+            let none = measure(&m, &settings(None));
+            let g = measure(&m, &settings(Some(SupportStyle::Grid)));
+            let tr = measure(&m, &settings(Some(SupportStyle::Tree)));
+            println!("hole {d:>4} mm {}: open edges {} | no support: part air {:.1} | grid {:.0} mm (air {:.1}) | tree {:.0} mm (air {:.1})",
+                if axis == 0 { "across belt" } else { "along belt " }, m.open_edges(), none.part_air, g.support_filament, g.part_air, tr.support_filament, tr.part_air);
+        }
+    }
+}
+
+#[test]
+#[ignore]
+fn skip_gap_table() {
+    let with = |st: SupportStyle, gap: f64| { let mut s = settings(Some(st)); s.process.support_skip_gap = gap; s };
+    let mut list: Vec<(String, Mesh)> = Vec::new();
+    for d in [3.0, 6.0, 10.0, 16.0] { list.push((format!("hole {d} across"), holed_block(24.0, d, 0))); }
+    for (n, m) in shapes() { if ["vase on a foot", "vase with cone roof", "T, arms across", "sphere r15", "vase on its side"].contains(&n) { list.push((n.to_string(), m)); } }
+    for (name, m) in list {
+        for st in [SupportStyle::Grid, SupportStyle::Tree] {
+            let a = measure(&m, &with(st, 0.0));
+            let b = measure(&m, &with(st, 7.0));
+            println!("{name:<22} {st:?}: support {:>5.0} -> {:>5.0} mm, part air {:.1} -> {:.1}, grip {:.0} -> {:.0}", a.support_filament, b.support_filament, a.part_air, b.part_air, a.grip, b.grip);
+        }
+    }
+}
+
+/// With the gap setting on, small holes get no support inside them, and
+/// supports standing on the belt or under a tall cavity roof stay.
+#[test]
+fn small_holes_can_skip_support() {
+    let with = |gap: f64| {
+        let mut s = settings(Some(SupportStyle::Grid));
+        s.process.support_skip_gap = gap;
+        s
+    };
+    let hole = holed_block(24.0, 4.0, 0);
+    assert!(measure(&hole, &with(0.0)).support_filament > 10.0, "the hole should get support by default");
+    let q = measure(&hole, &with(6.0));
+    assert!(q.support_filament < 1.0, "{:.0} mm of support in a 4 mm hole", q.support_filament);
+    let get = |n: &str| shapes().into_iter().find(|s| s.0 == n).unwrap().1;
+    for name in ["vase on a foot", "vase with cone roof"] {
+        let (a, b) = (measure(&get(name), &with(0.0)), measure(&get(name), &with(6.0)));
+        assert!((a.support_filament - b.support_filament).abs() < 1.0, "{name}: {:.0} -> {:.0} mm", a.support_filament, b.support_filament);
+    }
+}

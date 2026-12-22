@@ -575,6 +575,10 @@ pub struct ProcessSettings {
     pub support_xy_gap: f64,
     pub support_interface_layers: u32,
     pub support_min_area: f64,
+    /// Undersides with the model this close beneath them (the ceiling of a
+    /// hole, a short gap) get no support, mm; 0 supports every one. Such
+    /// supports stand on the model and are hard to get out.
+    pub support_skip_gap: f64,
     /// Tree supports: branch tip diameter, widest trunk, max lean from
     /// vertical (degrees) and spacing of tips under an overhang.
     pub tree_tip_diameter: f64,
@@ -688,6 +692,7 @@ impl Default for ProcessSettings {
             support_xy_gap: 0.6,
             support_interface_layers: 2,
             support_min_area: 1.0,
+            support_skip_gap: 0.0,
             tree_tip_diameter: 2.0,
             tree_max_diameter: 12.0,
             tree_branch_angle: 40.0,

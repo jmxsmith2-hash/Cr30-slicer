@@ -450,6 +450,7 @@ pub fn slice_plate(plate: &Plate, s: &Settings, progress: Progress) -> Result<Sl
             }
             let os = &obj_settings[k];
             let auto = support::overhangs(&obj_slices[k], os, &t);
+            let auto = support::skip_short_gaps(&obj_slices[k], auto, &t, os.process.support_skip_gap);
             let enforce = if o.has_paint(PAINT_ENFORCE) {
                 paint_regions(&machine[k], &o.paint, PAINT_ENFORCE, &plan, w)
             } else {
