@@ -315,31 +315,24 @@ fn generate_grid(slices: &[LayerSlice], ov: &[Shapes], s: &Settings, t: &BeltTra
     let m_contact = p.support_interface_layers.max(1) as usize;
     let clip = rect(0.0, 0.0, s.printer.bed_width, s.printer.gantry_travel);
 
-    // Propagate downward (towards the start of the print).
-    let mut support: Vec<Shapes> = vec![Vec::new(); n];
+    // Propagate downward (towards the start of the print). Only the carried
+    // column depends on the layer before; the side gap and the clean-up of
+    // what gets printed are done for all layers in parallel afterwards.
+    let contact: Vec<Shapes> = (0..n).into_par_iter().map(|i| contact_zone(slices, ov, t, i, m_contact, w)).collect();
+    let mut column: Vec<Shapes> = vec![Vec::new(); n];
     let mut carry: Shapes = Vec::new();
     for i in (0..n).rev() {
         let vshift = if i + 1 < n { layer_vshift(slices, t, i + 1) } else { 0.0 };
         let mut here = geom::translate(&carry, 0.0, -vshift);
-        let mut printable = Vec::new();
-        let contact = if here.is_empty() { Vec::new() } else { contact_zone(slices, ov, t, i, m_contact, w) };
-        if !contact.is_empty() {
+        if !here.is_empty() && !contact[i].is_empty() {
             // Hold up the next layers where they are actually laid down.
-            here = geom::union(&here, &contact);
+            here = geom::union(&here, &contact[i]);
         }
         if !here.is_empty() {
-            // The column stops where it runs into the part itself...
+            // The column stops where it runs into the part itself.
             here = geom::difference(&here, &slices[i].shapes);
             here = geom::intersection(&here, &clip);
-            // ...and keeps a side gap from it, except where it holds it up.
-            printable = geom::difference(&here, &keepout(&slices[i].shapes, &geom::union(&contact, &floor_zone(slices, t, i, p.support_xy_gap, w)), p.support_xy_gap, w));
         }
-        // Print only areas big enough for a line; carry everything downward.
-        let printable = geom::opening(&printable, p.line_width * 0.4);
-        support[i] = printable
-            .into_iter()
-            .filter(|sh| geom::shapes_area(&vec![sh.clone()]) >= p.support_min_area)
-            .collect();
         carry = geom::union(&here, &ov[i]);
         // Layers are tilted against the vertical support columns, so a curved
         // underside leaves thin stripes ~vshift apart. Close the gaps so the
@@ -350,7 +343,25 @@ fn generate_grid(slices: &[LayerSlice], ov: &[Shapes], s: &Settings, t: &BeltTra
             carry = geom::union(&geom::difference(&carry, &slices[i].shapes), &ov[i]);
         }
         carry = geom::simplify_shapes(&carry, 0.02);
+        column[i] = here;
     }
+    let support: Vec<Shapes> = column
+        .into_par_iter()
+        .enumerate()
+        .map(|(i, here)| {
+            if here.is_empty() {
+                return Vec::new();
+            }
+            // Keep a side gap from the part, except where the column holds
+            // it up or stands on it.
+            let keep = keepout(&slices[i].shapes, &geom::union(&contact[i], &floor_zone(slices, t, i, p.support_xy_gap, w)), p.support_xy_gap, w);
+            // Print only areas big enough for a line; everything was carried downward.
+            geom::opening(&geom::difference(&here, &keep), p.line_width * 0.4)
+                .into_iter()
+                .filter(|sh| geom::shapes_area(&vec![sh.clone()]) >= p.support_min_area)
+                .collect()
+        })
+        .collect();
     split_interface(slices, ov, support, s, t)
 }
 

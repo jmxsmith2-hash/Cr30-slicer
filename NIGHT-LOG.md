@@ -555,3 +555,14 @@ cleanly or be refused with a reason. No crashes, but two came out silently wrong
 
 Checked and fine: a sealed cavity (inner shell facing inward) prints as a cavity, with
 walls and skins around the void.
+
+## 19:50 UTC: faster grid supports
+
+Timing the support stage: with grid supports (the default) on, `generate_grid` was about
+870 ms of the torus's 1.75 s, all in one sequential layer-by-layer pass of about 17
+boolean operations per layer. Only the carried column depends on the layer before; the
+side-gap keep-out and the clean-up of what gets printed don't. Those now run for all
+layers in parallel after the sequential pass, and the contact zones are worked out in
+parallel beforehand. **The G-code is byte-identical** on the torus, sphere, overhang
+part, T-shape, ramp, tall part and pin. Torus with supports: 1.73–1.89 s down to
+1.41–1.55 s (about 19% less). Sphere: 0.63–0.71 s down to 0.57–0.62 s.
