@@ -89,6 +89,12 @@ pub fn shapes() -> Vec<(&'static str, Mesh)> {
     back.append(&shelf);
     back.rotate(2, 180.0);
     v.push(("shelf facing back", back));
+    // Vase on a narrower foot: a level ledge all the way round.
+    v.push((
+        "vase on a foot",
+        mesh_of(&revolve(&[(0.0, 0.0), (8.0, 0.0), (8.0, 10.0), (18.0, 10.0), (18.0, 30.0), (0.0, 30.0)], 64)),
+    ));
+    v.push(("plain box", Mesh::cube([20.0, 20.0, 20.0])));
     v
 }
 
@@ -271,6 +277,83 @@ fn supports_hold_up_curved_undersides() {
             let q = measure(&m, &settings(Some(style)));
             assert!(q.part_air < 0.5, "{name} {style:?}: {:.1} mm³ of the part prints on air", q.part_air);
             assert!(q.body_air < 3.0, "{name} {style:?}: {:.1} mm³ of support body prints on air", q.body_air);
+        }
+    }
+}
+
+/// How much of the ring `r0..r1` around the part's axis has support within
+/// `reach` mm, looking only at supports in the 5 mm under the ledge at `z`.
+fn ledge_cover(mesh: &Mesh, s: &Settings, r0: f64, r1: f64, z: f64) -> f64 {
+    let mut m = mesh.clone();
+    m.place_on_belt(s.printer.bed_width);
+    let b = m.vertices.iter().fold([f64::MAX, f64::MIN, f64::MAX, f64::MIN], |b, v| {
+        [b[0].min(v[0] as f64), b[1].max(v[0] as f64), b[2].min(v[1] as f64), b[3].max(v[1] as f64)]
+    });
+    let c = [(b[0] + b[1]) * 0.5, (b[2] + b[3]) * 0.5];
+    let r = pipeline::slice(&m, s, &|_, _| {}).unwrap();
+    let t = BeltTransform::new(r.gantry_angle);
+    let mut pts: Vec<[f64; 2]> = Vec::new();
+    for l in &r.layers {
+        for p in l.paths.iter().filter(|p| is_support(p.role)) {
+            let n = p.points.len();
+            for j in 0..if p.closed { n } else { n - 1 } {
+                let (a, e) = (p.points[j], p.points[(j + 1) % n]);
+                let k = (geom::dist(a, e) / 0.5).ceil().max(1.0) as usize;
+                for q in 0..=k {
+                    let f = q as f64 / k as f64;
+                    let w = t.machine_to_world([a[0] + (e[0] - a[0]) * f, a[1] + (e[1] - a[1]) * f, r.z_origin + l.z]);
+                    if w[2] > z - 5.0 && w[2] < z + 0.5 {
+                        pts.push([w[0], w[1]]);
+                    }
+                }
+            }
+        }
+    }
+    let (mut hit, mut all) = (0usize, 0usize);
+    let n = r1.ceil() as i32;
+    for ix in -n..=n {
+        for iy in -n..=n {
+            let d = ((ix * ix + iy * iy) as f64).sqrt();
+            if d < r0 || d > r1 {
+                continue;
+            }
+            all += 1;
+            let q = [c[0] + ix as f64, c[1] + iy as f64];
+            hit += pts.iter().any(|p| geom::dist(*p, q) < 2.5) as usize;
+        }
+    }
+    hit as f64 / all as f64
+}
+
+/// A level underside needs support at the default threshold, on any gantry
+/// angle, all the way round: it used to print in mid-air.
+#[test]
+fn level_undersides_are_supported() {
+    let (_, vase) = shapes().into_iter().find(|s| s.0 == "vase on a foot").unwrap();
+    for angle in [35.0, 44.2, 45.0] {
+        for style in [SupportStyle::Grid, SupportStyle::Tree] {
+            let mut s = settings(Some(style));
+            s.printer.gantry_angle = angle;
+            let c = ledge_cover(&vase, &s, 10.0, 17.0, 10.0);
+            assert!(c > 0.95, "{style:?} at {angle}°: only {:.0}% of the ledge is supported", c * 100.0);
+        }
+    }
+}
+
+/// Plain vertical walls hold themselves up, whichever way they face.
+#[test]
+fn vertical_walls_get_no_support() {
+    let boxy = Mesh::cube([20.0, 20.0, 20.0]);
+    let mut turned = Mesh::cube([20.0, 20.0, 20.0]);
+    turned.rotate(2, 45.0);
+    for (name, m) in [("box", boxy), ("turned box", turned), ("cylinder", Mesh::cylinder(10.0, 20.0, 64))] {
+        for angle in [35.0, 44.2, 45.0] {
+            for style in [SupportStyle::Grid, SupportStyle::Tree] {
+                let mut s = settings(Some(style));
+                s.printer.gantry_angle = angle;
+                let q = measure(&m, &s);
+                assert!(q.support_filament < 1.0, "{name} {style:?} at {angle}°: {:.0} mm of support", q.support_filament);
+            }
         }
     }
 }

@@ -24,11 +24,23 @@ fn rect(x0: f64, y0: f64, x1: f64, y1: f64) -> Shapes {
     vec![vec![vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1]]]]
 }
 
+/// How far from level an underside may slope and still be held up like a flat
+/// one, degrees.
+const FLAT_MARGIN: f64 = 8.0;
+
 /// Overhanging areas of every layer of one object.
+///
+/// One threshold cannot serve every direction on a tilted layer. At a gantry
+/// angle θ a level underside creeps down the gantry at 90° − θ from the layer
+/// normal, and a plain vertical wall creeps up it at θ: near 45° those are the
+/// same number, although only the underside hangs in the air. So growth down
+/// the gantry gets a tighter limit, set just under a level underside, and
+/// every other direction keeps `support_angle`.
 pub fn overhangs(slices: &[LayerSlice], s: &Settings, t: &BeltTransform) -> Vec<Shapes> {
     let p = &s.process;
     let w = p.line_width;
     let tan = p.support_angle.clamp(5.0, 89.0).to_radians().tan();
+    let flat_tan = (90.0 - t.sin.atan2(t.cos).to_degrees() - FLAT_MARGIN).clamp(5.0, 89.0).to_radians().tan();
     let belt = rect(-1e4, -1e4, 1e4, w);
     (0..slices.len())
         .into_par_iter()
@@ -43,7 +55,16 @@ pub fn overhangs(slices: &[LayerSlice], s: &Settings, t: &BeltTransform) -> Vec<
                 let dz = slices[i].z - slices[i - 1].z;
                 let shift = t.normal_shift_dz(dz);
                 let allow = slices[i].height * tan;
-                geom::offset(&geom::translate(&slices[i - 1].shapes, 0.0, shift), allow)
+                let below = &slices[i - 1].shapes;
+                let held = geom::offset(&geom::translate(below, 0.0, shift), allow);
+                // Moving the same reach up the gantry shortens it downward only.
+                let less = allow - slices[i].height * flat_tan;
+                if less > 0.0 {
+                    let up = geom::offset(&geom::translate(below, 0.0, shift + less), allow);
+                    geom::intersection(&held, &up)
+                } else {
+                    held
+                }
             };
             let mut ov = geom::difference(cur, &supported);
             ov = geom::difference(&ov, &belt);

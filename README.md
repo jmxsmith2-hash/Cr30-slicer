@@ -12,8 +12,10 @@ works in belt space from the start:
   perpendicular layer thickness; the belt advances `layer / sin 45°` per layer.
 - **Belt-aware supports.** Overhangs are measured against the layer they are printed
   onto, but support columns drop *straight down* onto the belt, and they are printed
-  before the part reaches them on the belt. Ceilings that run along the belt print
-  without support; only their floating leading edge is held up. Support reaches right up
+  before the part reaches them on the belt. Level undersides (within about 8° of flat)
+  are always held up, whatever the overhang threshold: on a 45° layer they lean as much
+  as a plain vertical wall, which needs nothing. Use a support blocker where you would
+  rather let one print in the air. Support reaches right up
   to the edge of an overhang that grows each layer (the XY gap only applies beside the
   part, not under it), and every support line lands on the layer below. Choose **grid**
   supports (sturdy) or **tree** supports (branches that merge on the way to the belt and
