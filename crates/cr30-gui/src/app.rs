@@ -1316,7 +1316,11 @@ impl App {
         let ctx2 = ctx.clone();
         std::thread::spawn(move || {
             let msg = match upload::test_connection(&host) {
-                Ok(state) => (format!("Connected to the Sonic Pad (Klipper is {state})"), Tone::Good),
+                Ok((state, _)) if state == "ready" => ("Connected: the printer is ready".to_string(), Tone::Good),
+                // Reachable, but Klipper can't print yet (printer off, MCU
+                // shut down, config error): say what it says.
+                Ok((state, said)) if said.is_empty() => (format!("Connected, but Klipper is {state}"), Tone::Warn),
+                Ok((state, said)) => (format!("Connected, but Klipper is {state}: {said}"), Tone::Warn),
                 Err(e) => (format!("No connection: {e}"), Tone::Bad),
             };
             *status.lock().unwrap() = Some(msg);

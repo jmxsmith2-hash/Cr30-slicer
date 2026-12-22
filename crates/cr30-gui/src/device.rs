@@ -217,7 +217,15 @@ fn print_card(ui: &mut egui::Ui, s: &PrinterStatus, action: &mut Option<&'static
     });
     if !active {
         ui.add_space(4.0);
-        ui.label(RichText::new(if s.state == "complete" { "Take the part off the belt end, then start the next one." } else { "Ready for the next print." }).color(theme::MUTED));
+        let next = match s.state.as_str() {
+            "complete" => "Take the part off the belt end, then start the next one.",
+            "cancelled" => "Cancelled. Clear the belt before the next print.",
+            // Klipper has stopped (MCU shutdown, a heater fault, a config
+            // error): it can't print until the cause is fixed and it restarts.
+            "error" => "Klipper has stopped and can't print. Fix the cause below, then run FIRMWARE_RESTART on the Sonic Pad.",
+            _ => "Ready for the next print.",
+        };
+        ui.label(RichText::new(next).color(if s.state == "error" { theme::BAD } else { theme::MUTED }));
         if !s.message.is_empty() {
             ui.label(RichText::new(&s.message).size(12.0).color(theme::MUTED));
         }

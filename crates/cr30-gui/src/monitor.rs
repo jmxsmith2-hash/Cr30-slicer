@@ -2,7 +2,7 @@
 //! temperatures with history, the webcam, the job queue and recent prints,
 //! plus pause / resume / cancel and print speed.
 
-use crate::upload::{agent, base_url};
+use crate::upload::{agent, base_url, read_reply};
 use serde_json::Value;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -129,7 +129,7 @@ impl Monitor {
         let (h, sh) = (self.host.clone(), self.shared.clone());
         std::thread::spawn(move || {
             let url = format!("{}{path}", base_url(&h));
-            let r = match agent().post(&url).send(&[][..]) {
+            let r = match read_reply(&url, agent().post(&url).send(&[][..])) {
                 Ok(_) => done,
                 Err(e) => format!("Failed: {e}"),
             };
@@ -155,7 +155,7 @@ impl Monitor {
         let (h, sh, id) = (self.host.clone(), self.shared.clone(), id.to_string());
         std::thread::spawn(move || {
             let url = format!("{}/server/job_queue/job?job_ids={id}", base_url(&h));
-            let r = match agent().delete(&url).call() {
+            let r = match read_reply(&url, agent().delete(&url).call()) {
                 Ok(_) => "Removed from the queue".to_string(),
                 Err(e) => format!("Failed: {e}"),
             };
@@ -176,13 +176,12 @@ impl Drop for Monitor {
 pub fn queue_upload(host: &str, filename: &str, gcode: &[u8]) -> Result<String, String> {
     let name = crate::upload::upload(host, filename, gcode, false)?;
     let url = format!("{}/server/job_queue/job?filenames={}", base_url(host), name);
-    agent().post(&url).send(&[][..]).map_err(|e| format!("{url}: {e}"))?;
+    read_reply(&url, agent().post(&url).send(&[][..]))?;
     Ok(name)
 }
 
 fn get_json(url: &str) -> Result<Value, String> {
-    let mut resp = agent().get(url).call().map_err(|e| format!("{url}: {e}"))?;
-    let body = resp.body_mut().read_to_string().map_err(|e| e.to_string())?;
+    let body = read_reply(url, agent().get(url).call())?;
     serde_json::from_str(&body).map_err(|e| format!("bad reply from {url}: {e}"))
 }
 
@@ -264,15 +263,17 @@ pub fn resolve_url(host: &str, u: &str) -> String {
     if u.starts_with("http://") || u.starts_with("https://") {
         return u.to_string();
     }
-    let h = host.trim().trim_end_matches('/');
-    let h = h.split("://").last().unwrap_or(h);
-    let hostname = h.split('/').next().unwrap_or(h).split(':').next().unwrap_or(h);
+    // Served by the web server on the default port, not Moonraker's.
+    let a = crate::upload::parse_addr(host);
     let path = if u.starts_with('/') { u.to_string() } else { format!("/{u}") };
-    format!("http://{hostname}{path}")
+    format!("{}://{}{path}", a.scheme, a.host)
 }
 
 fn fetch_image(url: &str) -> Result<(usize, usize, Vec<u8>), String> {
     let mut resp = agent().get(url).call().map_err(|e| format!("webcam: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("webcam: HTTP {} from {url}", resp.status().as_u16()));
+    }
     let bytes = resp.body_mut().with_config().limit(20 << 20).read_to_vec().map_err(|e| e.to_string())?;
     let img = image::load_from_memory(&bytes).map_err(|e| format!("webcam image: {e}"))?.to_rgba8();
     Ok((img.width() as usize, img.height() as usize, img.into_raw()))
@@ -326,5 +327,7 @@ mod tests {
         assert_eq!(resolve_url("192.168.1.5", "/webcam/?action=snapshot"), "http://192.168.1.5/webcam/?action=snapshot");
         assert_eq!(resolve_url("http://pad.local:7125", "webcam/snap"), "http://pad.local/webcam/snap");
         assert_eq!(resolve_url("x", "http://cam:8080/s.jpg"), "http://cam:8080/s.jpg");
+        assert_eq!(resolve_url("[fe80::1]:7125", "/webcam/snap"), "http://[fe80::1]/webcam/snap");
+        assert_eq!(resolve_url("https://pad.example/#/", "/webcam/snap"), "https://pad.example/webcam/snap");
     }
 }

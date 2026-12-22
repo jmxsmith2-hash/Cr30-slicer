@@ -2,51 +2,99 @@
 
 use std::time::Duration;
 
-pub(crate) fn base_url(host: &str) -> String {
-    // Accept whatever a user pastes: a bare address, the web UI's URL from
-    // the browser ("http://192.168.1.5/#/"), with or without a port.
-    let h = host.trim();
+/// A printer address as typed or pasted, taken apart.
+pub(crate) struct Addr {
+    pub scheme: &'static str,
+    /// Host name or IP; an IPv6 address keeps its brackets.
+    pub host: String,
+    pub port: Option<String>,
+}
+
+/// Accept whatever a user pastes: a bare address, the web UI's URL from the
+/// browser ("http://192.168.1.5/#/"), with or without a port or login.
+pub(crate) fn parse_addr(input: &str) -> Addr {
+    let h = input.trim();
     let (scheme, rest) = match h.split_once("://") {
         Some((s, r)) if s.eq_ignore_ascii_case("https") => ("https", r),
         Some((_, r)) => ("http", r),
         None => ("http", h),
     };
-    // Only the host and port: drop any path, query, fragment or login.
     let rest = rest.split(['/', '?', '#']).next().unwrap_or("");
     let rest = rest.rsplit('@').next().unwrap_or(rest);
-    // Moonraker listens on 7125 unless the user gave a port. An IPv6
-    // address is in brackets, and its colons are not a port.
-    let has_port = match rest.rfind(']') {
-        Some(b) => rest[b..].contains(':'),
-        None => rest.contains(':'),
+    // An IPv6 address is in brackets, and its colons are not a port.
+    let split_at = match rest.rfind(']') {
+        Some(b) => rest[b..].find(':').map(|i| b + i),
+        None => rest.find(':'),
     };
-    if has_port {
-        format!("{scheme}://{rest}")
-    } else {
-        format!("{scheme}://{rest}:7125")
+    match split_at {
+        Some(i) => Addr { scheme, host: rest[..i].to_string(), port: Some(rest[i + 1..].to_string()) },
+        None => Addr { scheme, host: rest.to_string(), port: None },
     }
 }
 
+/// Moonraker's address: it listens on 7125 unless the user gave a port.
+pub(crate) fn base_url(host: &str) -> String {
+    let a = parse_addr(host);
+    format!("{}://{}:{}", a.scheme, a.host, a.port.as_deref().unwrap_or("7125"))
+}
+
+/// HTTP client. Error statuses come back as replies, so Moonraker's own
+/// explanation can be shown (see `read_reply`).
 pub(crate) fn agent() -> ureq::Agent {
     ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(120)))
         .timeout_connect(Some(Duration::from_secs(5)))
+        .http_status_as_error(false)
         .build()
         .into()
 }
 
-/// Check the printer is reachable; returns Klipper's state string.
-pub fn test_connection(host: &str) -> Result<String, String> {
+/// The body of a successful reply. A failure says why in plain words:
+/// Moonraker's own message when it sent one ("Klippy Host not connected",
+/// "File currently in use"), else what went wrong reaching it.
+pub(crate) fn read_reply(url: &str, r: Result<ureq::http::Response<ureq::Body>, ureq::Error>) -> Result<String, String> {
+    let at = url.split("://").nth(1).and_then(|r| r.split('/').next()).unwrap_or(url).to_string();
+    let mut resp = r.map_err(|e| match e {
+        ureq::Error::HostNotFound => format!("can't find {at}: check the address"),
+        ureq::Error::Timeout(_) => format!("{at} didn't answer in time: is the Sonic Pad on and on this network?"),
+        ureq::Error::ConnectionFailed => format!("can't connect to {at}: is the Sonic Pad on and on this network?"),
+        ureq::Error::Io(io) if io.kind() == std::io::ErrorKind::ConnectionRefused => {
+            format!("nothing answers at {at}: is that the Sonic Pad, and is Moonraker running?")
+        }
+        e => format!("{at}: {e}"),
+    })?;
+    let status = resp.status();
+    let body = resp.body_mut().read_to_string().unwrap_or_default();
+    if status.is_success() {
+        return Ok(body);
+    }
+    let said = serde_json::from_str::<serde_json::Value>(&body)
+        .ok()
+        .and_then(|v| v["error"]["message"].as_str().map(one_line))
+        .filter(|m| !m.is_empty());
+    Err(match said {
+        Some(m) => format!("the Sonic Pad says: {m}"),
+        None if status.as_u16() == 404 => format!("{at} isn't Moonraker (no such page): check the address and port"),
+        None => format!("{at} answered HTTP {}", status.as_u16()),
+    })
+}
+
+/// Klipper's messages run over several lines; status lines want one.
+fn one_line(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Check the printer is reachable. Ok(state, message): Klipper's state
+/// ("ready", "startup", "shutdown", "error") and what it says about it.
+pub fn test_connection(host: &str) -> Result<(String, String), String> {
     let url = format!("{}/printer/info", base_url(host));
-    let mut resp = agent().get(&url).call().map_err(|e| format!("{url}: {e}"))?;
-    let body = resp.body_mut().read_to_string().map_err(|e| e.to_string())?;
-    let state = body
-        .split("\"state\"")
-        .nth(1)
-        .and_then(|r| r.split('"').nth(1))
-        .unwrap_or("unknown")
-        .to_string();
-    Ok(state)
+    let body = read_reply(&url, agent().get(&url).call())?;
+    let v: serde_json::Value = serde_json::from_str(&body).map_err(|_| format!("{url} isn't Moonraker (not a JSON reply)"))?;
+    let r = &v["result"];
+    Ok((
+        r["state"].as_str().unwrap_or("unknown").to_string(),
+        one_line(r["state_message"].as_str().unwrap_or("")),
+    ))
 }
 
 /// Upload `gcode` as `filename`; optionally start printing it right away.
@@ -79,11 +127,8 @@ pub fn upload(host: &str, filename: &str, gcode: &[u8], start_print: bool) -> Re
     );
     body.extend_from_slice(gcode);
     body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
-    agent()
-        .post(&url)
-        .header("Content-Type", &format!("multipart/form-data; boundary={boundary}"))
-        .send(&body[..])
-        .map_err(|e| format!("{url}: {e}"))?;
+    let r = agent().post(&url).header("Content-Type", &format!("multipart/form-data; boundary={boundary}")).send(&body[..]);
+    read_reply(&url, r)?;
     Ok(safe_name)
 }
 
@@ -107,12 +152,32 @@ mod tests {
 
 #[cfg(test)]
 mod live_tests {
-    /// Run against a real or mock Moonraker: CR30_MOONRAKER=192.168.1.50 cargo test -p cr30-gui -- --ignored
+    /// Against tools/mock_moonraker.py (ports 7125-7129 each play one
+    /// situation): CR30_MOCK=1 cargo test -p cr30-gui -- --ignored
+    #[test]
+    #[ignore]
+    fn moonraker_failures_are_explained() {
+        std::env::var("CR30_MOCK").expect("set CR30_MOCK and start the mock");
+        let e = super::test_connection("127.0.0.1:7126").unwrap_err();
+        assert_eq!(e, "the Sonic Pad says: Klippy Host not connected");
+        let (state, said) = super::test_connection("127.0.0.1:7127").unwrap();
+        assert_eq!(state, "shutdown");
+        assert!(said.starts_with("MCU 'mcu' shutdown: Timer too close"), "{said}");
+        let e = super::upload("127.0.0.1:7128", "a.gcode", b"G28\n", true).unwrap_err();
+        assert_eq!(e, "the Sonic Pad says: File currently in use");
+        let e = super::test_connection("127.0.0.1:7129").unwrap_err();
+        assert!(e.contains("isn't Moonraker"), "{e}");
+        let e = super::test_connection("127.0.0.1:7199").unwrap_err();
+        assert!(e.starts_with("nothing answers at 127.0.0.1:7199"), "{e}");
+    }
+
+    /// Run against a real Moonraker or tools/mock_moonraker.py:
+    /// CR30_MOONRAKER=192.168.1.50 cargo test -p cr30-gui -- --ignored
     #[test]
     #[ignore]
     fn upload_to_moonraker() {
         let host = std::env::var("CR30_MOONRAKER").expect("set CR30_MOONRAKER");
-        assert_eq!(super::test_connection(&host).unwrap(), "ready");
+        assert_eq!(super::test_connection(&host).unwrap().0, "ready");
         let name = super::upload(&host, "test part (1).gcode", b"; test\nG28\n", true).unwrap();
         assert_eq!(name, "test_part__1_.gcode");
     }

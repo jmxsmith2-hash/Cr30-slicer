@@ -584,3 +584,30 @@ Decision: performance work on walls stopped here. An exact shortcut that skips t
 thin-zone opening fires on 0% of torus and sphere islands (their tilted cuts really do
 have thin crescents) and saved nothing measurable on boxy parts, so it was reverted.
 Walls are now bound by the offset library's speed.
+
+## 20:35 UTC: Sonic Pad errors in plain words
+
+Moonraker explains every failure in its JSON reply. The app was throwing that away and
+showing "http status: 503". It now shows what Moonraker said, everywhere it talks to the
+printer (connection test, upload, queue, pause/resume/cancel, speed, monitor):
+
+- Sonic Pad on, Klipper down: "the Sonic Pad says: Klippy Host not connected".
+- A file that is printing: "the Sonic Pad says: File currently in use".
+- Can't connect at all: "nothing answers at 192.168.1.5:7125: is that the Sonic Pad, and
+  is Moonraker running?", or "can't find …" / "didn't answer in time".
+- An address that isn't Moonraker: "… isn't Moonraker (no such page): check the address
+  and port".
+
+**Test** used to say "Connected (Klipper is shutdown)" in green. A Klipper that is up but
+not ready (printer off, MCU shut down, config error) now gives an amber warning with
+Klipper's own message, folded onto one line. The Device card said **"Ready for the next
+print."** while showing an ERROR state. It now says Klipper has stopped and that
+FIRMWARE_RESTART is needed once the cause is fixed. A cancelled print asks you to clear
+the belt.
+
+The webcam snapshot link also uses the shared address parser, so https and IPv6 work.
+
+`tools/mock_moonraker.py` stands in for the Sonic Pad: one port per situation (ready,
+Klipper disconnected, shutdown, upload refused, not Moonraker). The two ignored live
+tests in `upload.rs` pass against it. The app was checked against it too: the pasted
+address `http://127.0.0.1:7127/#/` connects, and the shutdown state shows correctly.
