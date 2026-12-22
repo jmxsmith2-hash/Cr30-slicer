@@ -348,3 +348,43 @@ seconds.
   (whole-model; fails on the old code with 253 mm³).
 - Full test suite passes; 35/35 self-check runs pass.
 - Random sweep seed 404: 100 runs, 0 failures (8 correct "too big" refusals).
+
+## 14:10 UTC: sharp corners no longer spike out of offsets
+
+**Problem found:** every outline offset (walls, infill regions, brims) used a mitre
+join that only gave up on corners sharper than ~34°. Anything a bit blunter, like
+the ends of a thin sliver hole or a pointed tip of the part, grew a spike up to
+~3× the offset distance long. Two visible effects:
+- Outer walls poked out past sharp corners of the part (plastic outside the model).
+- At the bottom of the domed vase, a 4.7 × 0.3 mm sliver hole's spikes carved the
+  infill region away on both sides of it: 9 mm² of that layer got nothing.
+
+**Fix (geom.rs):** corners sharper than ~86° are cut off about one offset distance
+past the corner, close to where a true round offset reaches. Square and blunter
+corners stay exactly sharp, so boxes come out identical.
+
+**Also (layers.rs):** solid infill islands that are wide on average but have narrow
+stretches (rings, curved bands) now get loops that follow those stretches, instead
+of straight lines that leave a gap on each side where they run along one.
+
+| at 100% infill | before | after |
+|---|---|---|
+| vase with cone roof, gaps (mm³) | 126 | 111 |
+| …its worst layer (mm²) | 9.5 | 5.7 |
+| …plastic outside the part (mm³) | 9.3 | 4.2 |
+| vase on its side, outside the part | 16.1 | 7.6 |
+| cylinder along the belt, outside | 7.3 | 3.1 |
+| sphere, outside | 0.49 | 0.22 |
+| vase on its side, gaps | 9.8 | 12.8 |
+| boxes, cubes, holed block | same | same |
+
+The vase on its side has 3 mm³ more small gaps but a better worst layer and half
+the plastic outside it. Slicing speed and print times are unchanged (seconds).
+
+**Checks:**
+- New test `sliver_hole_tips_leave_no_gaps` (that vase layer): 8.8 mm² empty with the
+  old corner rule, under 1.5 now.
+- Full test suite passes; 35/35 self-check runs pass.
+- Random sweep seed 505: 100 runs, 0 failures (3 correct "too big" refusals).
+- Windows zip in `dist/` rebuilt at 13:30 with the earlier fixes; it will be rebuilt
+  again at the end.

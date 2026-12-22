@@ -86,22 +86,12 @@ pub fn offset(shapes: &Shapes, delta: f64) -> Shapes {
     if delta.abs() < 1e-9 {
         return shapes.clone();
     }
-    let style = OutlineStyle::new(delta).line_join(LineJoin::Miter(0.6));
-    let r = shapes.outline_custom(&style, opts());
-    simplify_shapes(&r, RESOLUTION)
-}
-
-/// [`offset`] whose corners sharper than `min_angle` (radians) are cut off
-/// about `delta` past the corner, as a round join would reach, instead of
-/// mitred far out along a thin tip. Blunter corners stay sharp.
-pub fn offset_clipped(shapes: &Shapes, delta: f64, min_angle: f64) -> Shapes {
-    if shapes.is_empty() {
-        return Vec::new();
-    }
-    if delta.abs() < 1e-9 {
-        return shapes.clone();
-    }
-    let style = OutlineStyle::new(delta).line_join(LineJoin::Miter(min_angle));
+    // Corners sharper than ~86° are cut off about `delta` past the corner,
+    // close to where a true (round) offset reaches. A looser limit let thin
+    // tips spike out ~3·delta: outer walls poked past sharp corners of the
+    // part, and a sliver hole's spikes carved the infill region away beside
+    // it. Square and blunter corners stay exactly sharp.
+    let style = OutlineStyle::new(delta).line_join(LineJoin::Miter(1.5));
     let r = shapes.outline_custom(&style, opts());
     simplify_shapes(&r, RESOLUTION)
 }

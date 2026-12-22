@@ -116,11 +116,10 @@ pub fn variable_walls(island: &Shapes, wp: &WallParams) -> Walls {
     // Infill gets its own space only where at least 1.5 lines of it fit.
     let thick_r = wall_total + 0.75 * w;
     let core = geom::offset(island, -thick_r);
-    // Back out to the island, except along sharp tips of the core: there a
-    // mitred offset reaches millimetres past where infill really fits (a
-    // tapered fin got no centre line). Right-angle and blunter corners keep
-    // their exact shape.
-    let opened = geom::offset_clipped(&core, thick_r, std::f64::consts::FRAC_PI_2);
+    // Back out to the island. (Sharp tips of the core are cut off by the
+    // offset, not mitred far past where infill fits: a tapered fin once got
+    // no centre line there.)
+    let opened = geom::offset(&core, thick_r);
     let inner = geom::offset(&core, 0.75 * w);
     // Where the part is too thin for walls plus infill. Hairline slivers
     // left by polygon round-off are not thin sections.
@@ -505,6 +504,26 @@ mod tests {
                 assert!(a < 0.15, "{count} walls: {a:.2} mm² unfilled at x {:.1}..{:.1}", b.min[0], b.max[0]);
             }
         }
+    }
+
+    /// A layer through the bottom of a domed vase: a 4.7 × 0.3 mm sliver of a
+    /// hole with needle-sharp ends. Mitred offsets once grew those ends into
+    /// spikes ~3× the offset long, which carved the infill region away on
+    /// both sides of the hole and left 9 mm² empty.
+    #[test]
+    fn sliver_hole_tips_leave_no_gaps() {
+        let outline = [
+            [89.3934, 1.1868], [88.6328, 0.0], [111.3672, 0.0], [110.6066, 1.1868], [109.5159, 2.58482], [108.33355, 3.82493],
+            [107.07095, 4.89517], [105.74025, 5.78524], [104.35427, 6.48657], [102.92635, 6.99239], [101.6571, 7.25866],
+            [101.47026, 7.29785], [100.0, 7.4], [98.52974, 7.29785], [97.07365, 6.99239], [95.64573, 6.48657], [94.25975, 5.78524],
+            [92.92905, 4.89517], [91.66645, 3.82493], [90.4841, 2.58482],
+        ];
+        let hole = [[97.65932, 2.82843], [98.82379, 3.07564], [100.0, 3.15736], [101.17621, 3.07564], [102.34912, 2.82843]];
+        let island: Shapes = vec![vec![outline.to_vec(), hole.to_vec()]];
+        let walls = variable_walls(&island, &WallParams { count: 3, w: 0.45, wo: 0.42, ..params() });
+        let lines = geom::union(&drawn(&walls), &walls.inner);
+        let empty = geom::shapes_area(&geom::opening(&geom::difference(&island, &lines), 0.05));
+        assert!(empty < 1.5, "{empty:.2} mm² left empty around the sliver hole (was 9.3)");
     }
 
     #[test]

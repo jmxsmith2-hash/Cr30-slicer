@@ -353,6 +353,8 @@ fn rectilinear_gap_fill(all: &Shapes, w: f64, initial: bool) -> Vec<ExtrusionPat
 /// ends meet the walls. Wider islands get straight lines at `angle`.
 fn solid_fill(region: &Shapes, role: Role, angle: f64, spacing: f64, w: f64, p: &ProcessSettings, initial: bool) -> Vec<ExtrusionPath> {
     const MAX_LOOPS: usize = 4;
+    /// Narrow stretches smaller than this (mm²) are just corners.
+    const NARROW_AREA: f64 = 2.0;
     let mut out = Vec::new();
     let mut wide: Shapes = Vec::new();
     for sh in region {
@@ -361,12 +363,21 @@ fn solid_fill(region: &Shapes, role: Role, angle: f64, spacing: f64, w: f64, p: 
         let one = vec![sh.clone()];
         let perim: f64 = sh.iter().map(|c| geom::contour_length(c, true)).sum();
         let width = if perim > 0.0 { 2.0 * geom::shapes_area(&one) / perim + spacing } else { f64::MAX };
-        if width > 2.0 * MAX_LOOPS as f64 * spacing {
-            wide.push(sh.clone());
-            continue;
-        }
-        // As many loops as fit across (two lines each), plus one for slack.
-        let count = ((width / (2.0 * spacing)).ceil() as usize + 1).clamp(1, MAX_LOOPS);
+        let count = if width > 2.0 * MAX_LOOPS as f64 * spacing {
+            // Wide on average, but rings and odd shapes can still have
+            // narrow stretches: straight lines running along one of those
+            // leave a gap on each side. Loops follow them instead.
+            let r = MAX_LOOPS as f64 * spacing;
+            let fits = geom::offset(&geom::offset(&one, -r), r);
+            if geom::shapes_area(&one) - geom::shapes_area(&fits) < NARROW_AREA {
+                wide.push(sh.clone());
+                continue;
+            }
+            MAX_LOOPS
+        } else {
+            // As many loops as fit across (two lines each), plus one for slack.
+            ((width / (2.0 * spacing)).ceil() as usize + 1).clamp(1, MAX_LOOPS)
+        };
         // The plastic of this island, reaching as far as straight lines would.
         let material = geom::offset(&one, spacing * 0.5);
         let wl = walls::variable_walls(
