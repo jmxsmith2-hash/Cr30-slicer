@@ -532,3 +532,26 @@ settings at a time, half to values no profile should have and half across the us
 range, and slices each in a thread with a time limit. 9,000 cases over three seeds: about
 2,100 accepted by the validator, all sliced and passed the self-check, and the rest
 refused.
+
+## 19:25 UTC: odd models: thin pins print, empty output refused
+
+New `tests/odd_models.rs` covers 20 valid but odd models: a 0.3 mm cube, a 0.05 mm
+wall, a zero-thickness sheet, a full-width plate, a 1 m rail, a tall spike, overlapping
+cubes, a sealed cavity, every face twice, an inside-out cube, 225 separate parts, a lone
+triangle, a cube missing its lid, a floating part, an 8k-face sphere, a 0.6 mm pin, a
+180 mm disc, a tilted cube and a model a kilometre from the origin. Each must slice
+cleanly or be refused with a reason. No crashes, but two came out silently wrong:
+
+1. **Pins 0.5 and 0.6 mm across printed nothing.** Each tilted layer cuts such a pin into a
+   0.6 × 0.85 mm blob: too small for a loop, and its medial axis is shorter than the
+   one-line minimum, so it was dropped. This is exactly the fine detail on miniatures
+   (spears, antennae). New fallback: an island that got no extrusion at all, but is at
+   least one minimum line wide, gets one short line along its long axis, sized to its
+   area. Pins now print at 86–89% of their solid volume, the same as 0.8–1 mm pins with
+   real walls (82–87%). The standard models are unchanged (same filament, time and move
+   count), so it only fires where nothing printed before.
+2. **A 0.05 mm wall "sliced" to an empty file.** It is now refused: "Nothing to print:
+   the model is thinner than the thinnest line the nozzle can lay (0.2 mm) everywhere."
+
+Checked and fine: a sealed cavity (inner shell facing inward) prints as a cavity, with
+walls and skins around the void.

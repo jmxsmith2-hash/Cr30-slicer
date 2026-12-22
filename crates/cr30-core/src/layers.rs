@@ -318,6 +318,61 @@ fn order_supports(mut paths: Vec<ExtrusionPath>) -> Vec<ExtrusionPath> {
     out
 }
 
+/// One short line for a blob too small for walls: along its long axis,
+/// through its centroid, as wide as the blob (clamped to min_w..max_w) and
+/// as long as keeps the plastic equal to the blob's area. None if the blob
+/// is narrower than `min_w` (nothing can print it).
+pub(crate) fn dot_path(island: &Shapes, min_w: f64, max_w: f64) -> Option<ExtrusionPath> {
+    let outline = island.first()?.first()?;
+    let n = outline.len();
+    if n < 3 {
+        return None;
+    }
+    // Area, centroid and second moments of the outline polygon.
+    let (mut a, mut cx, mut cy) = (0.0, 0.0, 0.0);
+    let (mut ixx, mut iyy, mut ixy) = (0.0, 0.0, 0.0);
+    let o = outline[0];
+    for i in 0..n {
+        let (p, q) = (outline[i], outline[(i + 1) % n]);
+        let (x0, y0, x1, y1) = (p[0] - o[0], p[1] - o[1], q[0] - o[0], q[1] - o[1]);
+        let cr = x0 * y1 - x1 * y0;
+        a += cr;
+        cx += (x0 + x1) * cr;
+        cy += (y0 + y1) * cr;
+        ixx += (y0 * y0 + y0 * y1 + y1 * y1) * cr;
+        iyy += (x0 * x0 + x0 * x1 + x1 * x1) * cr;
+        ixy += (x0 * y1 + 2.0 * x0 * y0 + 2.0 * x1 * y1 + x1 * y0) * cr;
+    }
+    a *= 0.5;
+    if a.abs() < 1e-9 {
+        return None;
+    }
+    let (cx, cy) = (cx / (6.0 * a), cy / (6.0 * a));
+    // Central moments; the long axis is where the spread is largest.
+    let (ixx, iyy, ixy) = (ixx / 12.0 - a * cy * cy, iyy / 12.0 - a * cx * cx, ixy / 24.0 - a * cx * cy);
+    let th = 0.5 * (2.0 * ixy).atan2(iyy - ixx);
+    let (u, v) = ([th.cos(), th.sin()], [-th.sin(), th.cos()]);
+    let (mut lo, mut hi, mut vlo, mut vhi) = (f64::MAX, f64::MIN, f64::MAX, f64::MIN);
+    for q in outline {
+        let (dx, dy) = (q[0] - o[0] - cx, q[1] - o[1] - cy);
+        let (s, t) = (dx * u[0] + dy * u[1], dx * v[0] + dy * v[1]);
+        lo = lo.min(s);
+        hi = hi.max(s);
+        vlo = vlo.min(t);
+        vhi = vhi.max(t);
+    }
+    let across = vhi - vlo;
+    if across < min_w {
+        return None;
+    }
+    let width = across.min(max_w);
+    let len = (a.abs() / width).min(hi - lo).max(0.05);
+    let c = [o[0] + cx, o[1] + cy];
+    let h = 0.5 * len;
+    let pts = vec![[c[0] - u[0] * h, c[1] - u[1] * h], [c[0] + u[0] * h, c[1] + u[1] * h]];
+    Some(ExtrusionPath::new(Role::OuterWall, pts, false, width))
+}
+
 fn nearest_point_dist(pts: &[Point], p: Point) -> f64 {
     pts.iter().map(|q| dist(*q, p)).fold(f64::MAX, f64::min)
 }
@@ -621,6 +676,15 @@ fn build_island(obj: &ObjectLayers, t: &BeltTransform, i: usize, regions: &Layer
     } else {
         fixed_walls(p, &island, w, wo, initial)
     };
+    // A cross-section too small for a loop and too round for a centre line
+    // (a thin pin cut by a tilted layer) would otherwise print nothing.
+    let mut thin = thin;
+    if walls.iter().all(|r| r.is_empty()) && thin.is_empty() && gaps.is_empty() {
+        if let Some(mut dot) = dot_path(&island, p.min_line_width.max(0.05), w * p.max_line_width_factor.max(1.0)) {
+            dot.initial = initial;
+            thin.push(dot);
+        }
+    }
     if p.fuzzy_skin && !initial {
         if let Some(outer) = walls.first_mut() {
             for (k, path) in outer.iter_mut().enumerate() {

@@ -7,7 +7,7 @@ use crate::layers::{build_layer, LayerCtx, ObjectLayers};
 use crate::mesh::Mesh;
 use crate::paths::LayerPaths;
 use crate::settings::{ObjectOverrides, Settings};
-use crate::paths::ExtrusionPath;
+use crate::paths::{ExtrusionPath, Role};
 use crate::settings::BrimType;
 use crate::slice::{
     paint_regions, painted_ranges, plan_adaptive, plan_uniform, slice_plan, LayerPlan, LayerSlice, MachineMesh,
@@ -660,6 +660,14 @@ pub fn slice_plate(plate: &Plate, s: &Settings, progress: Progress) -> Result<Sl
         layers.pop();
         all.truncate(layers.len());
     }
+    let model = |r: Role| !matches!(r, Role::Support | Role::SupportInterface | Role::Brim);
+    if !layers.iter().any(|l| l.paths.iter().any(|p| model(p.role))) {
+        return Err(format!(
+            "Nothing to print: the model is thinner than the thinnest line the nozzle can lay ({} mm) \
+             everywhere. Scale it up or make it thicker.",
+            p.min_line_width.max(0.05)
+        ));
+    }
     progress(0.92, "Writing G-code");
     let out = gcode::write_gcode(s, &layers, &all, &plate.changes, z_origin);
     tm("gcode");
@@ -678,9 +686,6 @@ pub fn slice_plate(plate: &Plate, s: &Settings, progress: Progress) -> Result<Sl
 
 #[cfg(test)]
 mod tests {
-    /// A stray point 668 m down the belt (a real mangled STL) once made the
-    /// slicer plan millions of layers and abort on a 28 GB allocation. Too
-    /// long a part, or too many copies, is now refused up front.
     /// Settings that can't work are refused with the setting named, before
     /// any slicing (zero layer height once crashed; NaN widths panicked in
     /// the geometry library; zero speeds wrote F0 moves).
@@ -716,6 +721,34 @@ mod tests {
         }
     }
 
+    /// A pin thinner than two lines but wider than one (detail on
+    /// miniatures) is cut by each tilted layer into a blob too round for a
+    /// centre line and too small for a loop. Pins of 0.5 and 0.6 mm once
+    /// printed nothing at all; now each layer gets one short line and the
+    /// plastic matches the pin, as it does for pins thick enough for walls.
+    /// Something thinner than the thinnest line is refused, not sliced to
+    /// an empty file.
+    #[test]
+    fn thin_pins_print_and_hairlines_are_refused() {
+        use super::*;
+        let s = Settings::default();
+        let fil_area = std::f64::consts::PI * (s.printer.filament_diameter / 2.0).powi(2);
+        for d in [0.5, 0.6, 0.8] {
+            let mut m = Mesh::cylinder(d / 2.0, 30.0, 24);
+            m.place_on_belt(200.0);
+            let r = slice(&m, &s, &|_, _| {}).ok().expect("slices");
+            let printed = r.layers.iter().filter(|l| l.paths.iter().any(|p| p.role == Role::OuterWall)).count();
+            assert!(printed as f64 > 0.9 * r.layers.len() as f64, "d {d}: {printed} of {} layers print", r.layers.len());
+            let vol = r.stats.filament_mm * fil_area;
+            let solid = std::f64::consts::PI * (d / 2.0).powi(2) * 30.0;
+            assert!(vol > 0.7 * solid && vol < 1.2 * solid, "d {d}: {vol:.2} mm³ for a {solid:.2} mm³ pin");
+        }
+        let mut hair = Mesh::cube([0.05, 20.0, 10.0]);
+        hair.place_on_belt(200.0);
+        let e = slice(&hair, &s, &|_, _| {}).err().expect("must refuse");
+        assert!(e.starts_with("Nothing to print"), "{e}");
+    }
+
     /// A belt wired to run the other way (belt_direction = -1): every belt
     /// move, the start and end G-code's included, must still carry the
     /// print away from the nozzle. The stock start G-code once rolled the
@@ -740,6 +773,9 @@ mod tests {
         }
     }
 
+    /// A stray point 668 m down the belt (a real mangled STL) once made the
+    /// slicer plan millions of layers and abort on a 28 GB allocation. Too
+    /// long a part, or too many copies, is now refused up front.
     #[test]
     fn absurd_lengths_are_refused() {
         use super::*;
