@@ -469,3 +469,7 @@ Also: the object panel's Lay flat / Along belt / Duplicate / Reset buttons now f
 panel width (they were text-width).
 
 **Checks:** 7 new orient tests and a CLI test; full suite passes; 35/35 self-check runs.
+- 17:55: **Auto orient every object** in the plate's ··· menu: turns each object that
+  benefits, then re-arranges the plate, as one undo step; says how many were turned and
+  whether any are too big every way round. Tried in the app with a T-shape, the ramp and
+  the overhang part: all three turned and the plate re-arranged.

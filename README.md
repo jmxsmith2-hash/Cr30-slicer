@@ -250,7 +250,8 @@ turns the motors off. Belt moves run at 5 mm/s, the stock limit.
 2. Click an object to select it. Move, rotate (long parts should lie along the belt; use
    **Along belt**), scale, **Lay flat** or duplicate it from its card in the left panel.
    **Auto orient** picks the stance that needs the least support on the belt, with a
-   good footing, and turns parts that are too tall or wide so they fit.
+   good footing, and turns parts that are too tall or wide so they fit. The plate's
+   **···** menu does it for every object at once and re-arranges the plate.
    Red-tinted faces point down, so check those with supports on.
 3. Optional: **Settings for this object** gives it its own walls, infill, flow, fuzzy
    skin and so on. The **Paint** tool marks where supports must or must not go, where the

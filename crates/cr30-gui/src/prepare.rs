@@ -182,6 +182,10 @@ impl App {
             theme::caps(ui, &format!("Plate · {} object{}", self.objects.len(), if self.objects.len() == 1 { "" } else { "s" }));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.menu_button(RichText::new("···").color(theme::MUTED), |ui| {
+                    if ui.add_enabled(!self.objects.is_empty(), egui::Button::new("Auto orient every object")).clicked() {
+                        self.auto_orient_all();
+                        ui.close();
+                    }
                     if ui.button("Clear the plate").clicked() {
                         self.clear_plate();
                         ui.close();

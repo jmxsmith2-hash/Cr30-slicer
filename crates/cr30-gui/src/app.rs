@@ -613,6 +613,11 @@ impl App {
 
     pub(crate) fn arrange(&mut self) {
         self.checkpoint();
+        self.arrange_now();
+    }
+
+    /// Arrange without an undo step of its own.
+    fn arrange_now(&mut self) {
         let mut plate = self.plate();
         plate.arrange(self.settings.printer.bed_width, 10.0);
         for (o, p) in self.objects.iter_mut().zip(plate.objects) {
@@ -697,6 +702,34 @@ impl App {
             Advice::Keep => self.toast("Already stands about as well as it can", Tone::Info),
             Advice::FitsNoWay => self.toast("Too big to fit on the printer any way round: scale it down", Tone::Warn),
         }
+    }
+
+    /// Auto orient every object, then arrange the plate (one undo step).
+    pub(crate) fn auto_orient_all(&mut self) {
+        use cr30_core::orient::Advice;
+        let advice: Vec<Advice> =
+            self.objects.iter().map(|o| cr30_core::orient::best_orientation(&o.mesh, &self.settings)).collect();
+        let turned = advice.iter().filter(|a| matches!(a, Advice::Turn(_))).count();
+        let too_big = advice.iter().filter(|a| matches!(a, Advice::FitsNoWay)).count();
+        if turned > 0 {
+            self.checkpoint();
+            for (o, a) in self.objects.iter_mut().zip(&advice) {
+                if let Advice::Turn(r) = a {
+                    o.ops.push(Op::Matrix(r.rotation));
+                    o.rebuild();
+                }
+            }
+            self.arrange_now();
+        }
+        let mut msg = match turned {
+            0 => "Every object already stands about as well as it can".to_string(),
+            1 => "Turned 1 object for the belt and re-arranged the plate".to_string(),
+            n => format!("Turned {n} objects for the belt and re-arranged the plate"),
+        };
+        if too_big > 0 {
+            msg += &format!("; {too_big} too big to fit any way round");
+        }
+        self.toast(msg, if too_big > 0 { Tone::Warn } else if turned > 0 { Tone::Good } else { Tone::Info });
     }
 
     /// Turn the object so its longest side runs along the belt.
