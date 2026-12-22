@@ -318,15 +318,7 @@ impl Mesh {
 
     /// Count edges not shared by exactly two triangles (0 for a watertight mesh).
     pub fn open_edges(&self) -> usize {
-        let mut m: HashMap<(u32, u32), i32> = HashMap::default();
-        for t in &self.triangles {
-            for k in 0..3 {
-                let a = t[k];
-                let b = t[(k + 1) % 3];
-                *m.entry((a.min(b), a.max(b))).or_default() += 1;
-            }
-        }
-        m.values().filter(|&&c| c != 2).count()
+        crate::repair::EdgeTable::new(&self.triangles).open_count()
     }
 
     /// Simple cube, handy for tests and calibration.

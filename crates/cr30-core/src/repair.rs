@@ -3,7 +3,69 @@
 use crate::mesh::{Aabb, Mesh};
 use spade::{ConstrainedDelaunayTriangulation, Point2, Triangulation};
 use crate::geom::HashMap;
+use rayon::prelude::*;
 use std::collections::VecDeque;
+
+/// The undirected edges of a triangle list: every (edge, triangle) pair,
+/// sorted by edge and then triangle, so the triangles on one edge sit
+/// together in the order a scan of the list would find them, and where each
+/// triangle's three edges are in that list. Built with a parallel sort: much
+/// faster than a hash map of lists on big meshes.
+pub(crate) struct EdgeTable {
+    /// (edge, triangle << 2 | which of its edges)
+    half: Vec<(u64, u32)>,
+    /// Per triangle and edge: where that edge's run starts in `half`, and its length.
+    slots: Vec<[(u32, u32); 3]>,
+}
+
+pub(crate) fn edge_key(a: u32, b: u32) -> u64 {
+    ((a.min(b) as u64) << 32) | a.max(b) as u64
+}
+
+impl EdgeTable {
+    pub(crate) fn new(tris: &[[u32; 3]]) -> EdgeTable {
+        let mut half: Vec<(u64, u32)> = tris
+            .par_iter()
+            .enumerate()
+            .flat_map_iter(|(i, t)| (0..3).map(move |k| (edge_key(t[k], t[(k + 1) % 3]), (i as u32) << 2 | k as u32)))
+            .collect();
+        half.par_sort_unstable();
+        let mut slots = vec![[(0u32, 0u32); 3]; tris.len()];
+        let mut start = 0usize;
+        for run in half.chunk_by(|a, b| a.0 == b.0) {
+            for &(_, v) in run {
+                slots[(v >> 2) as usize][(v & 3) as usize] = (start as u32, run.len() as u32);
+            }
+            start += run.len();
+        }
+        EdgeTable { half, slots }
+    }
+
+    /// The triangles on edge `k` of triangle `i`, as built.
+    fn on_edge(&self, i: usize, k: usize) -> impl Iterator<Item = usize> + '_ {
+        let (s, n) = self.slots[i][k];
+        self.half[s as usize..(s + n) as usize].iter().map(|e| (e.1 >> 2) as usize)
+    }
+
+    fn edge_len(&self, i: usize, k: usize) -> usize {
+        self.slots[i][k].1 as usize
+    }
+
+    /// Each edge with the triangles on it.
+    fn runs(&self) -> impl Iterator<Item = &[(u64, u32)]> {
+        self.half.chunk_by(|a, b| a.0 == b.0)
+    }
+
+    /// Edges not shared by exactly two triangles.
+    pub(crate) fn open_count(&self) -> usize {
+        self.runs().filter(|r| r.len() != 2).count()
+    }
+
+    /// Edges used by only one triangle.
+    fn boundary(&self) -> HashMap<u64, ()> {
+        self.runs().filter(|r| r.len() == 1).map(|r| (r[0].0, ())).collect()
+    }
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RepairReport {
@@ -89,13 +151,10 @@ fn inside_box(a: &Aabb, b: &Aabb) -> bool {
 
 /// Groups of triangles connected through shared edges.
 fn edge_components(tris: &[[u32; 3]]) -> Vec<Vec<usize>> {
-    let mut by_edge: HashMap<(u32, u32), Vec<usize>> = HashMap::default();
-    for (i, t) in tris.iter().enumerate() {
-        for k in 0..3 {
-            let (a, b) = (t[k], t[(k + 1) % 3]);
-            by_edge.entry((a.min(b), a.max(b))).or_default().push(i);
-        }
-    }
+    edge_components_with(tris, &EdgeTable::new(tris))
+}
+
+fn edge_components_with(tris: &[[u32; 3]], edges: &EdgeTable) -> Vec<Vec<usize>> {
     let mut comp = vec![usize::MAX; tris.len()];
     let mut out = Vec::new();
     for s in 0..tris.len() {
@@ -107,10 +166,8 @@ fn edge_components(tris: &[[u32; 3]]) -> Vec<Vec<usize>> {
         comp[s] = id;
         let mut q = VecDeque::from([s]);
         while let Some(i) = q.pop_front() {
-            let t = tris[i];
             for k in 0..3 {
-                let (a, b) = (t[k], t[(k + 1) % 3]);
-                for &j in &by_edge[&(a.min(b), a.max(b))] {
+                for j in edges.on_edge(i, k) {
                     if comp[j] == usize::MAX {
                         comp[j] = id;
                         list.push(j);
@@ -164,14 +221,9 @@ impl Mesh {
         rep.merged_vertices = n0 - verts.len();
 
         // 4. consistent winding: neighbours must use shared edges in opposite directions
-        let mut by_edge: HashMap<(u32, u32), Vec<usize>> = HashMap::default();
-        for (i, t) in tris.iter().enumerate() {
-            for k in 0..3 {
-                let (a, b) = (t[k], t[(k + 1) % 3]);
-                by_edge.entry((a.min(b), a.max(b))).or_default().push(i);
-            }
-        }
+        let edges = EdgeTable::new(&tris);
         let mut done = vec![false; tris.len()];
+        let mut flipped = vec![false; tris.len()];
         for s in 0..tris.len() {
             if done[s] {
                 continue;
@@ -182,11 +234,12 @@ impl Mesh {
                 let t = tris[i];
                 for k in 0..3 {
                     let (a, b) = (t[k], t[(k + 1) % 3]);
-                    let list = &by_edge[&(a.min(b), a.max(b))];
-                    if list.len() != 2 {
+                    // A flipped triangle's edges come in the reverse order.
+                    let ko = if flipped[i] { [2, 1, 0][k] } else { k };
+                    if edges.edge_len(i, ko) != 2 {
                         continue; // only trust manifold edges
                     }
-                    let j = if list[0] == i { list[1] } else { list[0] };
+                    let j = edges.on_edge(i, ko).find(|&j| j != i).unwrap_or(i);
                     if done[j] {
                         continue;
                     }
@@ -194,6 +247,7 @@ impl Mesh {
                     let same_dir = (0..3).any(|m| u[m] == a && u[(m + 1) % 3] == b);
                     if same_dir {
                         tris[j] = [u[0], u[2], u[1]];
+                        flipped[j] = true;
                         rep.flipped += 1;
                     }
                     done[j] = true;
@@ -203,18 +257,13 @@ impl Mesh {
         }
 
         // 5. fill holes: chain boundary edges into loops and fan them from their centre
-        let mut count: HashMap<(u32, u32), u32> = HashMap::default();
-        for t in &tris {
-            for k in 0..3 {
-                let (a, b) = (t[k], t[(k + 1) % 3]);
-                *count.entry((a.min(b), a.max(b))).or_default() += 1;
-            }
-        }
+        // (Flipping keeps a triangle's edges, so the table still holds.)
+        let open = edges.boundary();
         let mut next: HashMap<u32, Vec<u32>> = HashMap::default();
-        for t in &tris {
+        for t in tris.iter().filter(|_| !open.is_empty()) {
             for k in 0..3 {
                 let (a, b) = (t[k], t[(k + 1) % 3]);
-                if count[&(a.min(b), a.max(b))] == 1 {
+                if open.contains_key(&edge_key(a, b)) {
                     // the hole runs the other way round
                     next.entry(b).or_default().push(a);
                 }
@@ -262,7 +311,8 @@ impl Mesh {
         }
 
         // 6. each shell should enclose positive volume (cavities negative)
-        let comps = edge_components(&tris);
+        let edges = if rep.holes_filled + rep.flipped > 0 { EdgeTable::new(&tris) } else { edges };
+        let comps = edge_components_with(&tris, &edges);
         let boxes: Vec<Aabb> = comps
             .iter()
             .map(|c| bounds_of(&verts, &c.iter().map(|&i| tris[i]).collect::<Vec<_>>()))
@@ -281,7 +331,7 @@ impl Mesh {
         }
         self.vertices = verts;
         self.triangles = tris;
-        rep.open_edges_left = self.open_edges();
+        rep.open_edges_left = edges.open_count();
         rep
     }
 

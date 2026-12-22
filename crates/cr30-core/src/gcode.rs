@@ -91,6 +91,41 @@ pub fn junction_speed(a: Point, b: Point, accel: f64, scv: f64) -> f64 {
     (accel.max(1.0) * jd * r).sqrt()
 }
 
+/// Append `v` with `p` decimals, exactly as `{:.p$}` would write it, but
+/// several times faster: G-code is mostly numbers. Values within a hair of
+/// a rounding tie (or not finite) go through the standard formatter, so the
+/// output is the same to the last digit.
+fn push_fixed(out: &mut String, v: f64, p: usize) {
+    const POW: [f64; 6] = [1.0, 10.0, 100.0, 1e3, 1e4, 1e5];
+    let x = v.abs() * POW[p];
+    let r = x.round();
+    if !(x < 1e15) || ((x - x.floor()) - 0.5).abs() < 1e-6 {
+        let _ = write!(out, "{v:.p$}");
+        return;
+    }
+    if v.is_sign_negative() {
+        out.push('-');
+    }
+    let mut n = r as u64;
+    let mut buf = [0u8; 24];
+    let mut i = buf.len();
+    let mut digits = 0;
+    loop {
+        if digits == p && p > 0 {
+            i -= 1;
+            buf[i] = b'.';
+        }
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        digits += 1;
+        if n == 0 && digits > p {
+            break;
+        }
+    }
+    out.push_str(std::str::from_utf8(&buf[i..]).unwrap());
+}
+
 impl<'a> Writer<'a> {
     fn line(&mut self, s: &str) {
         self.out.push_str(s);
@@ -222,7 +257,14 @@ impl<'a> Writer<'a> {
         let old_accel = self.accel;
         self.set_accel(pr.travel_accel);
         let f = pr.travel_speed * 60.0;
-        self.line(&format!("G0 X{:.3} Y{:.3} F{f:.0}", to[0], to[1]));
+        let o = &mut self.out;
+        o.push_str("G0 X");
+        push_fixed(o, to[0], 3);
+        o.push_str(" Y");
+        push_fixed(o, to[1], 3);
+        o.push_str(" F");
+        push_fixed(o, f, 0);
+        o.push('\n');
         self.feed = f;
         self.time += move_time(d, pr.travel_speed, self.accel, pr.square_corner_velocity);
         self.pos = to;
@@ -479,17 +521,24 @@ impl<'a> Writer<'a> {
                 }
             }
             let sg = segs[j];
-            let mut line = format!("G1 X{:.3} Y{:.3}", sg.to[0], sg.to[1]);
+            let o = &mut self.out;
+            o.push_str("G1 X");
+            push_fixed(o, sg.to[0], 3);
+            o.push_str(" Y");
+            push_fixed(o, sg.to[1], 3);
             if (sg.z - cur_z).abs() > 1e-6 {
-                let _ = write!(line, " Z{:.4}", sg.z * lz.zsign);
+                o.push_str(" Z");
+                push_fixed(o, sg.z * lz.zsign, 4);
                 cur_z = sg.z;
             }
-            let _ = write!(line, " E{:.5}", sg.e);
+            o.push_str(" E");
+            push_fixed(o, sg.e, 5);
             if (sg.f - cur_f).abs() > 0.5 {
-                let _ = write!(line, " F{:.0}", sg.f);
+                o.push_str(" F");
+                push_fixed(o, sg.f, 0);
                 cur_f = sg.f;
             }
-            self.line(&line);
+            o.push('\n');
             let scv = s.printer.square_corner_velocity;
             let dir = |k: usize| {
                 let g = &segs[k];
@@ -891,6 +940,28 @@ pub fn fmt_time(t: f64) -> String {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn push_fixed_matches_the_standard_formatter() {
+        let mut vals: Vec<f64> = vec![0.0, -0.0, 0.5, 1.5, 2.5, -2.5, 0.0005, 1.0005, 0.00049999, -0.0001, 123.4565, 1e9 + 0.25, f64::NAN, f64::INFINITY, -f64::INFINITY, 1e20];
+        let mut x: u64 = 0x2545_f491_4f6c_dd1d;
+        for _ in 0..200_000 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            let mag = [1.0, 10.0, 1000.0, 0.01, 1e6][(x % 5) as usize];
+            vals.push(((x >> 11) as f64 / (1u64 << 53) as f64 - 0.5) * 2.0 * mag);
+            // values on and near decimal ties
+            vals.push(((x % 2_000_000) as f64 - 1e6) / 2000.0);
+        }
+        for &v in &vals {
+            for p in 0..=5 {
+                let mut a = String::new();
+                push_fixed(&mut a, v, p);
+                assert_eq!(a, format!("{v:.p$}"), "{v:e} with {p} decimals");
+            }
+        }
+    }
     use super::*;
     #[test]
     fn trapezoid() {

@@ -283,6 +283,11 @@ pub fn slice(mesh: &Mesh, s: &Settings, progress: Progress) -> Result<SliceResul
 
 pub fn slice_plate(plate: &Plate, s: &Settings, progress: Progress) -> Result<SliceResult, String> {
     let t0 = Instant::now();
+    let tm = |label: &str| {
+        if std::env::var("CR30_TIMING").is_ok() {
+            eprintln!("[{:>7.1} ms] {label}", t0.elapsed().as_secs_f64() * 1000.0);
+        }
+    };
     let plate = plate.with_copies(s.process.copies, s.process.copy_gap);
     let objects: Vec<&PlateObject> = plate.objects.iter().filter(|o| !o.mesh.triangles.is_empty()).collect();
     if objects.is_empty() {
@@ -339,6 +344,7 @@ pub fn slice_plate(plate: &Plate, s: &Settings, progress: Progress) -> Result<Sl
         }
     }
 
+    tm("checks");
     progress(0.02, "Transforming to belt space");
     let obj_settings: Vec<Settings> = objects.iter().map(|o| s.with_overrides(&o.overrides)).collect();
     let machine: Vec<MachineMesh> = objects.par_iter().map(|o| MachineMesh::new(&o.mesh, &t)).collect();
@@ -348,6 +354,7 @@ pub fn slice_plate(plate: &Plate, s: &Settings, progress: Progress) -> Result<Sl
         .map(|(o, os)| os.process.support_enabled || o.has_paint(PAINT_ENFORCE))
         .collect();
     let any_support = wants_support.iter().any(|w| *w);
+    tm("belt space");
 
     // Belt grip: footprints, brim area, and parts that barely touch the belt.
     let footprints: Vec<Shapes> = objects.iter().map(|o| crate::brim::footprint(&o.mesh)).collect();
@@ -366,6 +373,7 @@ pub fn slice_plate(plate: &Plate, s: &Settings, progress: Progress) -> Result<Sl
     };
     let brim_y = crate::brim::y_range(&brim_region);
 
+    tm("footprints");
     progress(0.05, "Planning layers");
     let p = &s.process;
     // On a belt, a support column under a point at height z is printed
@@ -414,11 +422,7 @@ pub fn slice_plate(plate: &Plate, s: &Settings, progress: Progress) -> Result<Sl
         return Err("Slicing produced no layers. Is the model watertight and on the belt?".into());
     }
 
-    let tm = |label: &str| {
-        if std::env::var("CR30_TIMING").is_ok() {
-            eprintln!("[{:>7.1} ms] {label}", t0.elapsed().as_secs_f64() * 1000.0);
-        }
-    };
+    tm("layer plan");
     progress(0.08, "Slicing");
     let mut obj_slices: Vec<Vec<LayerSlice>> = machine.iter().map(|m| slice_plan(m, &plan)).collect();
     let n = plan.len();

@@ -255,6 +255,12 @@ fn run() -> Result<(), String> {
     if inputs.is_empty() {
         return Err("no input model given".into());
     }
+    let t0 = std::time::Instant::now();
+    let tm = |label: &str| {
+        if std::env::var("CR30_TIMING").is_ok() {
+            eprintln!("[{:>7.1} ms] cli: {label}", t0.elapsed().as_secs_f64() * 1000.0);
+        }
+    };
     let mut plate = Plate::default();
     let mut placed = true;
     for input in &inputs {
@@ -275,6 +281,7 @@ fn run() -> Result<(), String> {
             placed = false;
         }
     }
+    tm("loaded");
     if repair {
         for o in &mut plate.objects {
             let rep = o.mesh.repair();
@@ -290,6 +297,7 @@ fn run() -> Result<(), String> {
             }
         }
     }
+    tm("repaired");
     let transformed = (scale - 1.0).abs() > 1e-9 || !rotations.is_empty();
     for o in &mut plate.objects {
         if (scale - 1.0).abs() > 1e-9 {
@@ -323,6 +331,7 @@ fn run() -> Result<(), String> {
         eprintln!("saved project {}", pp.display());
     }
     let input = &inputs[0];
+    tm("placed");
     let res = cr30_core::slice_plate(&plate, &settings, &|f, msg| {
         let _ = (f, msg);
     })?;
@@ -330,7 +339,9 @@ fn run() -> Result<(), String> {
         eprintln!("warning: {w}");
     }
     let out = output.unwrap_or_else(|| input.with_extension("gcode"));
+    tm("sliced");
     std::fs::write(&out, &res.gcode).map_err(|e| format!("{}: {e}", out.display()))?;
+    tm("written");
     let st = &res.stats;
     eprintln!("sliced in {} ms: {} layers", res.slice_ms, st.layers);
     eprintln!(
@@ -342,6 +353,7 @@ fn run() -> Result<(), String> {
     );
     eprintln!("wrote {}", out.display());
     eprint!("{}", cr30_core::check::check_gcode(&res.gcode, &settings));
+    tm("checked");
     Ok(())
 }
 

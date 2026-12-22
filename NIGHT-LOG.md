@@ -203,3 +203,46 @@ real binary: option order, options on top of a project, and a bad preset.
 
 Also: the app's support note now says supports can stand on the model's floor
 inside a cavity.
+
+## 09:15 UTC: 26–35% faster, same output to the byte
+
+I timed every step of a CLI run on the 160k-triangle torus (new `CR30_TIMING=1`
+marks in the CLI and in the early pipeline steps), with 1 and 4 threads.
+
+- **Toolpaths** scale almost perfectly: 2.36 s on 1 thread, 0.56 s on 4.
+- **Three steps ran on one thread and took a third of the run:**
+  - mesh repair: 300 ms
+  - G-code writing: 256 ms
+  - self-check: 125 ms
+
+  On a Windows PC with 8–16 threads they would be most of the wait.
+
+**What changed:**
+- **Mesh repair: 300 → 59 ms.** It built four hash maps of edge lists (one `Vec`
+  per edge), then walked them with lookups. Now one edge table is built with a
+  parallel sort, and each triangle knows where its three edges sit in it, so the
+  winding and shell walks look neighbours up directly. The order of triangles on
+  each edge matches the old lists, so the walks visit triangles in the same order.
+  `Mesh::open_edges` uses the same table.
+- **G-code writing: 256 → ~110 ms.** Float formatting (`{:.3}`) and a temporary
+  `String` per move line were most of it. A small fixed-point writer now appends
+  numbers straight into the output. Within 1e-6 of a rounding tie it hands the
+  value to the standard formatter, so the digits are identical. A test checks this
+  on 1.2 million values at 0–5 decimals: ties, -0.0, NaN, infinities.
+
+**Proof the output didn't change:** I built the last commit (716fede) separately and
+sliced every test model and all 24 broken files three ways (plain; supports; arcs +
+Marlin + scarf). G-code and messages are byte-identical in all 117 runs. Full test
+suite passes, and 35/35 self-check runs pass.
+
+| best of 3 | before | after |
+|---|---|---|
+| torus (160k triangles) | 1.48 s | 1.09 s |
+| sphere (89k) | 0.70 s | 0.53 s |
+| sample part | 0.10 s | 0.08 s |
+| tall part | 0.11 s | 0.07 s |
+
+Not changed, on purpose: the wall offsets. In the profile, `i_overlay`'s
+intersection solver accounts for most of them, and that cost comes from the number
+of contour vertices, not from repeated calls: each island needs each offset once.
+Coarser contours would be faster but cost surface accuracy, which isn't worth it.
