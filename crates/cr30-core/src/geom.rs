@@ -151,6 +151,9 @@ pub fn convex_hull(pts: &[Point]) -> Vec<Point> {
         }
         h.pop();
     }
+    // Room for twice the input stays reserved otherwise: tree supports keep
+    // close to a million hulls of ~17 points made from ~200 (1.4 GB once).
+    h.shrink_to_fit();
     h
 }
 

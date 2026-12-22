@@ -632,3 +632,21 @@ per object. I tried tightening the measure itself (shrinking or opening the cont
 but a shrink also hides the real cavity cases in `warns_about_supports_on_the_model`, so I
 kept the measure. The test now also slices 4 tree-supported cones on their tips (2.7 mm³ each)
 and fails without the fix.
+
+## 23:50 UTC: big batches: half the memory, same G-code
+
+Batch of 50 T-shapes with the app's own settings (tree supports, gyroid, 3 walls):
+- Memory: the CLI peaked at 1.97 GB; 1.5 GB of that appeared during tree supports, while
+  slicing itself used 27 MB. Cause: `geom::convex_hull` reserved room for twice its input
+  points (often 200+) for a result of ~17 points, and tree supports keep ~876k of these hulls
+  at once. Trimming each hull once built gives a peak of 0.89 GB. In the app, slicing the same
+  batch now adds about 0.5 GB instead of 1.7 GB (peak 1.17 GB vs 2.29 GB under software GL).
+  The G-code is byte-identical on the 50-copy batch and on T-shape, torus and sphere with grid
+  and tree supports.
+- Speed: left alone, deliberately. 50 copies take ~57 s with trees, about 1.1 s per copy, and
+  time grows linearly with the number of copies. Of that, about 12 s is cutting branches into
+  layers (already parallel), about 13 s is the pass that keeps only branches resting on
+  something (each layer depends on the one before, so it can't be split), and about 25 s is
+  toolpaths (already parallel). The only big win would be slicing one copy and repeating it,
+  but copies share layers at the slant, so that is a redesign, not a safe fix. With grid
+  supports a copy costs about 40 ms.
