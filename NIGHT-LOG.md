@@ -566,3 +566,21 @@ layers in parallel after the sequential pass, and the contact zones are worked o
 parallel beforehand. **The G-code is byte-identical** on the torus, sphere, overhang
 part, T-shape, ramp, tall part and pin. Torus with supports: 1.73–1.89 s down to
 1.41–1.55 s (about 19% less). Sphere: 0.63–0.71 s down to 0.57–0.62 s.
+
+## 20:10 UTC: Sonic Pad address: accept what users paste
+
+`base_url` (used for upload and every monitor request) broke on an address pasted from
+the browser. `http://192.168.1.5/#/` became `http://192.168.1.5/#:7125`, so every request
+went to the web UI on port 80: the connection test reported "unknown" and uploads failed.
+A path after the host, a login, or a bracketed IPv6 address broke it the same way. It
+now keeps only the scheme, host and port (adding Moonraker's 7125 when no port is
+given), with unit tests for each form.
+
+Checked end to end against a mock Moonraker (a small Python server that parses the
+multipart upload). `127.0.0.1`, `http://127.0.0.1/#/` and `127.0.0.1:7125/server` all
+connect ("ready") and upload with root=gcodes and print=true. The file name
+`test part (1).gcode` arrives as `test_part__1_.gcode`.
+Decision: performance work on walls stopped here. An exact shortcut that skips the
+thin-zone opening fires on 0% of torus and sphere islands (their tilted cuts really do
+have thin crescents) and saved nothing measurable on boxy parts, so it was reverted.
+Walls are now bound by the offset library's speed.

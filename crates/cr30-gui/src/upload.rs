@@ -3,14 +3,27 @@
 use std::time::Duration;
 
 pub(crate) fn base_url(host: &str) -> String {
-    let h = host.trim().trim_end_matches('/');
-    let h = if h.starts_with("http://") || h.starts_with("https://") { h.to_string() } else { format!("http://{h}") };
-    // Moonraker listens on 7125 unless the user gave a port.
-    let after_scheme = h.split("://").nth(1).unwrap_or("");
-    if after_scheme.contains(':') {
-        h
+    // Accept whatever a user pastes: a bare address, the web UI's URL from
+    // the browser ("http://192.168.1.5/#/"), with or without a port.
+    let h = host.trim();
+    let (scheme, rest) = match h.split_once("://") {
+        Some((s, r)) if s.eq_ignore_ascii_case("https") => ("https", r),
+        Some((_, r)) => ("http", r),
+        None => ("http", h),
+    };
+    // Only the host and port: drop any path, query, fragment or login.
+    let rest = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let rest = rest.rsplit('@').next().unwrap_or(rest);
+    // Moonraker listens on 7125 unless the user gave a port. An IPv6
+    // address is in brackets, and its colons are not a port.
+    let has_port = match rest.rfind(']') {
+        Some(b) => rest[b..].contains(':'),
+        None => rest.contains(':'),
+    };
+    if has_port {
+        format!("{scheme}://{rest}")
     } else {
-        format!("{h}:7125")
+        format!("{scheme}://{rest}:7125")
     }
 }
 
@@ -81,6 +94,14 @@ mod tests {
     fn urls() {
         assert_eq!(base_url("192.168.1.5"), "http://192.168.1.5:7125");
         assert_eq!(base_url("http://pad.local:80/"), "http://pad.local:80");
+        // Pasted from the browser's address bar.
+        assert_eq!(base_url(" http://192.168.1.5/#/ "), "http://192.168.1.5:7125");
+        assert_eq!(base_url("192.168.1.5:7125/server/info"), "http://192.168.1.5:7125");
+        assert_eq!(base_url("HTTP://Pad.local/fluidd?x=1"), "http://Pad.local:7125");
+        assert_eq!(base_url("https://pad.example:8443/"), "https://pad.example:8443");
+        assert_eq!(base_url("http://user:pw@192.168.1.5"), "http://192.168.1.5:7125");
+        assert_eq!(base_url("[fe80::1]"), "http://[fe80::1]:7125");
+        assert_eq!(base_url("[fe80::1]:7125"), "http://[fe80::1]:7125");
     }
 }
 
@@ -92,6 +113,7 @@ mod live_tests {
     fn upload_to_moonraker() {
         let host = std::env::var("CR30_MOONRAKER").expect("set CR30_MOONRAKER");
         assert_eq!(super::test_connection(&host).unwrap(), "ready");
-        super::upload(&host, "test part (1).gcode", b"; test\nG28\n", true).unwrap();
+        let name = super::upload(&host, "test part (1).gcode", b"; test\nG28\n", true).unwrap();
+        assert_eq!(name, "test_part__1_.gcode");
     }
 }
