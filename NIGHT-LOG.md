@@ -300,7 +300,7 @@ for internal gaps that don't show, so I kept 15%.
 - Random sweep seed 303: 100 runs, 0 failures (3 correct "too big" refusals). Seeds
   101 and 202 (240 runs, before this change) were also clean.
 
-## 13:30 UTC: no more empty middles in thin walls
+## 13:29 UTC: no more empty middles in thin walls
 
 **Problem found:** the variable-width walls left *nothing at all* down the middle of
 any section exactly 1.5, 3.5, 5.5… lines thick (0.68, 1.58, 2.48, 3.38 mm with the
@@ -349,7 +349,7 @@ seconds.
 - Full test suite passes; 35/35 self-check runs pass.
 - Random sweep seed 404: 100 runs, 0 failures (8 correct "too big" refusals).
 
-## 14:10 UTC: sharp corners no longer spike out of offsets
+## 13:58 UTC: sharp corners no longer spike out of offsets
 
 **Problem found:** every outline offset (walls, infill regions, brims) used a mitre
 join that only gave up on corners sharper than ~34°. Anything a bit blunter, like
@@ -389,7 +389,7 @@ the plastic outside it. Slicing speed and print times are unchanged (seconds).
 - Windows zip in `dist/` rebuilt at 13:30 with the earlier fixes; it will be rebuilt
   again at the end.
 
-## 14:40 UTC: gap fill beside solid infill
+## 14:09 UTC: gap fill beside solid infill
 
 **Problem found:** where a curved wall runs nearly parallel to the 45° solid infill
 lines, a sliver is left between the last line and the wall: too thin for another
@@ -420,7 +420,7 @@ about the same.
 limit 60 mm³); 35/35 self-check runs pass; random sweep seed 606: 100 runs, 0 failures
 (8 correct "too big" refusals).
 
-## 15:05 UTC: OBJ models open
+## 14:15 UTC: OBJ models open
 
 Many models on Printables and Thingiverse come as OBJ, so the slicer now opens them
 alongside STL and 3MF: in the app (Open dialog, drag and drop) and on the command line.
@@ -431,7 +431,7 @@ A face that points past the vertices gives an error naming the line; a file with
 points or lines says so. A 30 mm sphere written as an OBJ of quads slices and passes
 the self-check. New test: `obj_files_load`. Full suite passes.
 
-## 17:40 UTC: belt-aware auto orient
+## 17:41 UTC: belt-aware auto orient
 
 New **Auto orient** (button in the object panel and its right-click menu; `--orient`
 on the command line). On a 45° belt, a face needs support when it points back against
@@ -469,7 +469,7 @@ Also: the object panel's Lay flat / Along belt / Duplicate / Reset buttons now f
 panel width (they were text-width).
 
 **Checks:** 7 new orient tests and a CLI test; full suite passes; 35/35 self-check runs.
-- 17:55: **Auto orient every object** in the plate's ··· menu: turns each object that
+- 17:44: **Auto orient every object** in the plate's ··· menu: turns each object that
   benefits, then re-arranges the plate, as one undo step; says how many were turned and
   whether any are too big every way round. Tried in the app with a T-shape, the ramp and
   the overhang part: all three turned and the plate re-arranged.
@@ -497,7 +497,7 @@ After the fix: 6,000 meshes (seed 77) gave 2,286 sliced and 455 refused, and 8,0
 its G-code self-check. The default test runs 240 (2 s); `FUZZ_N` and `FUZZ_SEED` set a
 long run.
 
-## 18:50 UTC: settings fuzzing: validator, ASA preset, reversed belt
+## 18:36 UTC: settings fuzzing: validator, ASA preset, reversed belt
 
 Survey: each of the 98 numeric settings set to 0, -1, 1e-6, 1e6, NaN and inf, one at a
 time, sliced by the CLI under a 3 GB memory cap, 564 runs in all. **75 went wrong:**
@@ -533,7 +533,7 @@ range, and slices each in a thread with a time limit. 9,000 cases over three see
 2,100 accepted by the validator, all sliced and passed the self-check, and the rest
 refused.
 
-## 19:25 UTC: odd models: thin pins print, empty output refused
+## 18:50 UTC: odd models: thin pins print, empty output refused
 
 New `tests/odd_models.rs` covers 20 valid but odd models: a 0.3 mm cube, a 0.05 mm
 wall, a zero-thickness sheet, a full-width plate, a 1 m rail, a tall spike, overlapping
@@ -556,7 +556,7 @@ cleanly or be refused with a reason. No crashes, but two came out silently wrong
 Checked and fine: a sealed cavity (inner shell facing inward) prints as a cavity, with
 walls and skins around the void.
 
-## 19:50 UTC: faster grid supports
+## 19:00 UTC: faster grid supports
 
 Timing the support stage: with grid supports (the default) on, `generate_grid` was about
 870 ms of the torus's 1.75 s, all in one sequential layer-by-layer pass of about 17
@@ -567,7 +567,7 @@ parallel beforehand. **The G-code is byte-identical** on the torus, sphere, over
 part, T-shape, ramp, tall part and pin. Torus with supports: 1.73–1.89 s down to
 1.41–1.55 s (about 19% less). Sphere: 0.63–0.71 s down to 0.57–0.62 s.
 
-## 20:10 UTC: Sonic Pad address: accept what users paste
+## 19:13 UTC: Sonic Pad address: accept what users paste
 
 `base_url` (used for upload and every monitor request) broke on an address pasted from
 the browser. `http://192.168.1.5/#/` became `http://192.168.1.5/#:7125`, so every request
@@ -585,7 +585,7 @@ thin-zone opening fires on 0% of torus and sphere islands (their tilted cuts rea
 have thin crescents) and saved nothing measurable on boxy parts, so it was reverted.
 Walls are now bound by the offset library's speed.
 
-## 20:35 UTC: Sonic Pad errors in plain words
+## 19:24 UTC: Sonic Pad errors in plain words
 
 Moonraker explains every failure in its JSON reply. The app was throwing that away and
 showing "http status: 503". It now shows what Moonraker said, everywhere it talks to the
@@ -611,3 +611,9 @@ The webcam snapshot link also uses the shared address parser, so https and IPv6 
 Klipper disconnected, shutdown, upload refused, not Moonraker). The two ignored live
 tests in `upload.rs` pass against it. The app was checked against it too: the pasted
 address `http://127.0.0.1:7127/#/` connects, and the shutdown state shows correctly.
+
+Note (19:30): the times in the headings above were wrong, running up to an hour ahead of
+the clock. They are now corrected to each change's commit time. From here on they come
+from `date`.
+- 19:31: rebuilt `dist/cr30-slicer-windows.zip` (untracked) with everything through fc573a7:
+  both exes, README and the 8 profiles with the new belt placeholders.
