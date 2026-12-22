@@ -1,0 +1,276 @@
+//! How well supports hold things up, measured on the sliced toolpaths.
+//!
+//! On a belt printer every layer is printed onto the layer before it, offset
+//! along the layer normal. For each layer this works out which printed
+//! plastic has nothing under it (neither the previous layer nor support):
+//!
+//! - part on air: area of the part's layer region with nothing beneath it,
+//! - support on air: support plastic with nothing beneath it,
+//!
+//! both as a volume (area × layer height), plus the support plastic used.
+//!
+//! `cargo test --release -p cr30-core --test support_quality -- --ignored --nocapture`
+//! prints the table; the non-ignored test guards the main numbers.
+
+use cr30_core::belt::BeltTransform;
+use cr30_core::geom::{self, Shapes};
+use cr30_core::paths::{ExtrusionPath, Role};
+use cr30_core::settings::{Settings, SupportStyle};
+use cr30_core::slice::{slice_plan, LayerPlan, MachineMesh};
+use cr30_core::{pipeline, Mesh};
+use i_overlay::core::fill_rule::FillRule;
+
+type Tri = [[f64; 3]; 3];
+
+/// Surface of revolution around the world Z axis through `profile`
+/// (radius, height) points, closed at both ends if a radius is 0.
+fn revolve(profile: &[(f64, f64)], n: usize) -> Vec<Tri> {
+    let mut tris = Vec::new();
+    let pt = |r: f64, z: f64, k: usize| {
+        let a = k as f64 / n as f64 * std::f64::consts::TAU;
+        [r * a.cos(), r * a.sin(), z]
+    };
+    for w in profile.windows(2) {
+        let ((r0, z0), (r1, z1)) = (w[0], w[1]);
+        for k in 0..n {
+            let (a, b, c, d) = (pt(r0, z0, k), pt(r0, z0, k + 1), pt(r1, z1, k + 1), pt(r1, z1, k));
+            if r0 > 1e-9 {
+                tris.push([a, b, c]);
+            }
+            if r1 > 1e-9 {
+                tris.push([a, c, d]);
+            }
+        }
+    }
+    tris
+}
+
+fn mesh_of(tris: &[Tri]) -> Mesh {
+    Mesh::from_soup(tris)
+}
+
+/// The test shapes: (name, mesh in world coordinates).
+pub fn shapes() -> Vec<(&'static str, Mesh)> {
+    let mut v = Vec::new();
+    v.push(("sphere r15", Mesh::sphere(15.0, 64)));
+    // Cylinder lying across the belt (axis along X).
+    let mut across = Mesh::cylinder(12.0, 40.0, 64);
+    across.rotate(1, 90.0);
+    v.push(("cylinder across belt", across));
+    // Cylinder lying along the belt (axis along Y).
+    let mut along = Mesh::cylinder(12.0, 40.0, 64);
+    along.rotate(0, 90.0);
+    v.push(("cylinder along belt", along));
+    // Cone standing on its tip.
+    v.push(("cone on its tip", mesh_of(&revolve(&[(0.0, 0.0), (15.0, 25.0), (0.0, 25.0)], 64))));
+    // Hollow vase lying on its side: a tube, 3 mm wall, closed bottom.
+    let mut vase = mesh_of(&revolve(&[(0.0, 0.0), (14.0, 0.0), (14.0, 50.0), (11.0, 50.0), (11.0, 3.0), (0.0, 3.0)], 64));
+    vase.rotate(0, 90.0);
+    v.push(("vase on its side", vase));
+    // Upright round vase with an inner cone roof (a hollow cylinder whose
+    // cavity is capped by a cone, like the round brick vase).
+    v.push((
+        "vase with cone roof",
+        mesh_of(&revolve(
+            &[(0.0, 0.0), (15.0, 0.0), (15.0, 40.0), (0.0, 40.0), (0.0, 30.0), (12.0, 20.0), (12.0, 2.0), (0.0, 2.0)],
+            64,
+        )),
+    ));
+    // T: a pillar with arms sticking out across the belt.
+    let mut t = Mesh::cube([10.0, 10.0, 25.0]);
+    let mut arms = Mesh::cube([40.0, 10.0, 5.0]);
+    arms.translate([-15.0, 0.0, 20.0]);
+    t.append(&arms);
+    v.push(("T, arms across", t));
+    // Shelf sticking out backwards (towards the part already printed).
+    let mut back = Mesh::cube([10.0, 10.0, 25.0]);
+    let mut shelf = Mesh::cube([10.0, 20.0, 5.0]);
+    shelf.translate([0.0, 10.0, 20.0]);
+    back.append(&shelf);
+    back.rotate(2, 180.0);
+    v.push(("shelf facing back", back));
+    v
+}
+
+/// Offset with round joins (exact growing and shrinking by a disc).
+fn off(shapes: &Shapes, d: f64) -> Shapes {
+    use i_overlay::mesh::float::outline::offset::OutlineOffset;
+    use i_overlay::mesh::float::style::{LineJoin, OutlineStyle};
+    if shapes.is_empty() || d.abs() < 1e-9 {
+        return shapes.clone();
+    }
+    shapes.outline(&OutlineStyle::new(d).line_join(LineJoin::Round(0.05)))
+}
+
+fn open_(shapes: &Shapes, d: f64) -> Shapes {
+    off(&off(shapes, -d), d)
+}
+
+fn stroke(p: &ExtrusionPath) -> Vec<Vec<[f64; 2]>> {
+    let n = p.points.len();
+    let segs = if p.closed { n } else { n.saturating_sub(1) };
+    let mut out = Vec::with_capacity(segs);
+    for j in 0..segs {
+        let a = p.points[j];
+        let b = p.points[(j + 1) % n];
+        let d = geom::dist(a, b);
+        if d < 1e-6 {
+            continue;
+        }
+        let r = p.segment_width(j) * 0.5;
+        let (ux, uy) = ((b[0] - a[0]) / d, (b[1] - a[1]) / d);
+        let (nx, ny) = (-uy * r, ux * r);
+        out.push(vec![[a[0] - nx, a[1] - ny], [b[0] - nx, b[1] - ny], [b[0] + nx, b[1] + ny], [a[0] + nx, a[1] + ny]]);
+        // round joints, so the outline has no notches
+        out.push((0..12).map(|k| {
+            let t = k as f64 / 12.0 * std::f64::consts::TAU;
+            [b[0] + r * t.cos(), b[1] + r * t.sin()]
+        }).collect());
+    }
+    out
+}
+
+fn material(paths: &[ExtrusionPath], keep: impl Fn(Role) -> bool) -> Shapes {
+    let quads: Vec<Vec<[f64; 2]>> = paths.iter().filter(|p| keep(p.role)).flat_map(stroke).collect();
+    if quads.is_empty() {
+        return Vec::new();
+    }
+    geom::from_contours(&quads, FillRule::NonZero)
+}
+
+fn is_support(r: Role) -> bool {
+    matches!(r, Role::Support | Role::SupportInterface)
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct Quality {
+    /// Layers with more than 1 mm² of part on air: (layer, mm², Y range).
+    pub worst: Vec<(usize, f64, f64, f64)>,
+    /// Part plastic printed on air, mm³.
+    pub part_air: f64,
+    /// Support plastic printed on air, mm³ (gaps up to 2.8 mm count as bridged).
+    pub support_air: f64,
+    /// Of that, support body (columns, branches) rather than interface.
+    pub body_air: f64,
+    /// Support plastic, mm of filament.
+    pub support_filament: f64,
+    pub layers: usize,
+    pub time_s: f64,
+}
+
+pub fn measure(mesh: &Mesh, s: &Settings) -> Quality {
+    let mut m = mesh.clone();
+    m.place_on_belt(s.printer.bed_width);
+    let r = pipeline::slice(&m, s, &|_, _| {}).unwrap();
+    let t = BeltTransform::new(r.gantry_angle);
+    let w = s.process.line_width;
+    // Overhang a line can take without sagging: half its width.
+    let allow = 0.5 * w;
+    let belt = vec![vec![vec![[-1e4, -1e4], [1e4, -1e4], [1e4, w], [-1e4, w]]]];
+    // Part region: the slicer's own outline of each layer, from the same mesh
+    // sliced at the same belt positions.
+    let plan: Vec<LayerPlan> =
+        r.layers.iter().map(|l| LayerPlan { lo: r.z_origin + l.z - l.step * 0.5, step: l.step, height: l.height }).collect();
+    let slices = slice_plan(&MachineMesh::new(&m, &t), &plan);
+    let regions: Vec<(Shapes, Shapes)> =
+        r.layers.iter().zip(&slices).map(|(l, sl)| (sl.shapes.clone(), material(&l.paths, is_support))).collect();
+    let mut q = Quality { layers: r.layers.len(), time_s: r.stats.time_s, ..Default::default() };
+    for j in 1..r.layers.len() {
+        let (l0, l1) = (&r.layers[j - 1], &r.layers[j]);
+        let ns = t.normal_shift_dz(l1.z - l0.z);
+        let (part0, sup0) = &regions[j - 1];
+        let (part1, sup1) = &regions[j];
+        let base = off(&geom::translate(&geom::union(part0, sup0), 0.0, ns), allow);
+        let base = geom::union(&base, &belt);
+        let h = l1.height;
+        let air = open_(&geom::difference(part1, &base), 0.05);
+        let a = geom::shapes_area(&air);
+        q.part_air += a * h;
+        if a > 1.0 {
+            let b = geom::bbox(&air);
+            q.worst.push((j, a, b.min[1], b.max[1]));
+        }
+        // Support lines may bridge the gaps between the sparse lines below.
+        let close = 1.4;
+        let sup0c = off(&off(sup0, close), -close);
+        let base_s = geom::union(&off(&geom::translate(&geom::union(part0, &sup0c), 0.0, ns), allow), &belt);
+        let sair = open_(&geom::difference(sup1, &base_s), 0.05);
+        let a = geom::shapes_area(&sair);
+        q.support_air += a * h;
+        let body1 = material(&l1.paths, |r| r == Role::Support);
+        q.body_air += geom::shapes_area(&open_(&geom::difference(&body1, &base_s), 0.05)) * h;
+        if a > 1.0 && std::env::var("WHAT").as_deref() == Ok("sup") {
+            let b = geom::bbox(&sair);
+            // which roles lie in the floating area
+            let roles: std::collections::BTreeSet<String> = l1.paths.iter().filter(|p| is_support(p.role) && p.points.iter().any(|q| geom::point_in_shapes(&off(&sair, 0.3), *q))).map(|p| format!("{:?}", p.role)).collect();
+            q.worst.push((j, a, b.min[1], b.max[1]));
+            eprintln!("sup layer {j}: {a:.1} mm² Y {:.1}..{:.1} X {:.1}..{:.1} islands {} roles {:?}", b.min[1], b.max[1], b.min[0], b.max[0], sair.len(), roles);
+        }
+    }
+    let fil_area = std::f64::consts::PI * (s.printer.filament_diameter * 0.5).powi(2);
+    for l in &r.layers {
+        for p in l.paths.iter().filter(|p| is_support(p.role)) {
+            q.support_filament += p.length() * p.width * l.height / fil_area;
+        }
+    }
+    q
+}
+
+fn settings(style: Option<SupportStyle>) -> Settings {
+    let mut s = Settings::default();
+    s.process.support_enabled = style.is_some();
+    if let Some(st) = style {
+        s.process.support_style = st;
+    }
+    s
+}
+
+#[test]
+#[ignore]
+fn support_quality_table() {
+    println!("{:<22} {:>6} | {:>9} | {:>9} {:>9} {:>9} {:>7} | {:>9} {:>9} {:>9} {:>7}", "shape", "layers", "none:air", "grid:air", "sup air", "body air", "sup mm", "tree:air", "sup air", "body air", "sup mm");
+    for (name, m) in shapes() {
+        let none = measure(&m, &settings(None));
+        let g = measure(&m, &settings(Some(SupportStyle::Grid)));
+        let tr = measure(&m, &settings(Some(SupportStyle::Tree)));
+        println!(
+            "{:<22} {:>6} | {:>9.1} | {:>9.1} {:>9.1} {:>9.1} {:>7.0} | {:>9.1} {:>9.1} {:>9.1} {:>7.0}",
+            name, none.layers, none.part_air, g.part_air, g.support_air, g.body_air, g.support_filament, tr.part_air, tr.support_air, tr.body_air, tr.support_filament
+        );
+    }
+}
+
+#[test]
+#[ignore]
+fn where_is_the_air() {
+    let name = std::env::var("SHAPE").unwrap_or("vase on its side".into());
+    let style = match std::env::var("STYLE").as_deref() { Ok("grid") => Some(SupportStyle::Grid), Ok("tree") => Some(SupportStyle::Tree), _ => None };
+    let (_, m) = shapes().into_iter().find(|s| s.0 == name).unwrap();
+    let q = measure(&m, &settings(style));
+    println!("{name}: {:.1} mm³ part on air over {} layers", q.part_air, q.worst.len());
+    for (j, a, y0, y1) in q.worst.iter().take(30) {
+        println!("layer {j:>4}: {a:>7.1} mm²  Y {y0:.1}..{y1:.1}");
+    }
+}
+
+
+
+
+
+/// Supports must hold up an underside that starts in mid-air and curves
+/// outward every layer, and the support itself must stack.
+#[test]
+fn supports_hold_up_curved_undersides() {
+    let mut across = Mesh::cylinder(8.0, 16.0, 48);
+    across.rotate(1, 90.0);
+    let cone = mesh_of(&revolve(&[(0.0, 0.0), (9.0, 14.0), (0.0, 14.0)], 48));
+    for (name, m) in [("cylinder across belt", across), ("cone on its tip", cone)] {
+        let none = measure(&m, &settings(None));
+        assert!(none.part_air > 5.0, "{name}: the test shape should need support ({:.1} mm³)", none.part_air);
+        for style in [SupportStyle::Grid, SupportStyle::Tree] {
+            let q = measure(&m, &settings(Some(style)));
+            assert!(q.part_air < 0.5, "{name} {style:?}: {:.1} mm³ of the part prints on air", q.part_air);
+            assert!(q.body_air < 3.0, "{name} {style:?}: {:.1} mm³ of support body prints on air", q.body_air);
+        }
+    }
+}

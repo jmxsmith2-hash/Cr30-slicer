@@ -419,8 +419,7 @@ pub fn check_gcode(gcode: &str, s: &Settings) -> CheckReport {
         }
         // Extrusion.
         let len = if is_arc {
-            // Chord length is a safe lower bound for the arc length.
-            ((target[0] - pos[0]).powi(2) + (target[1] - pos[1]).powi(2)).sqrt()
+            arc_length(pos, target, param(&words, 'I'), param(&words, 'J'), cmd == "G2")
         } else {
             ((target[0] - pos[0]).powi(2) + (target[1] - pos[1]).powi(2) + dz * dz).sqrt()
         };
@@ -555,6 +554,29 @@ pub fn check_gcode(gcode: &str, s: &Settings) -> CheckReport {
     rep
 }
 
+/// Length of a G2/G3 arc (I/J centre form) in XY. Falls back to the chord
+/// when the centre is missing or doesn't fit both ends.
+fn arc_length(from: [f64; 3], to: [f64; 3], i: Option<f64>, j: Option<f64>, clockwise: bool) -> f64 {
+    let chord = ((to[0] - from[0]).powi(2) + (to[1] - from[1]).powi(2)).sqrt();
+    let (Some(i), Some(j)) = (i, j) else { return chord };
+    let c = [from[0] + i, from[1] + j];
+    let r0 = i.hypot(j);
+    let r1 = (to[0] - c[0]).hypot(to[1] - c[1]);
+    if r0 < 1e-9 || (r0 - r1).abs() > 0.05 + r0 * 0.01 {
+        return chord;
+    }
+    let a0 = (from[1] - c[1]).atan2(from[0] - c[0]);
+    let a1 = (to[1] - c[1]).atan2(to[0] - c[0]);
+    let tau = std::f64::consts::TAU;
+    let mut sweep = if clockwise { a0 - a1 } else { a1 - a0 };
+    sweep = sweep.rem_euclid(tau);
+    // Same start and end: a full circle.
+    if sweep < 1e-9 {
+        sweep = tau;
+    }
+    sweep * (r0 + r1) * 0.5
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -618,5 +640,16 @@ mod tests {
         let g = format!("{START}G1 X230 Y250 F3000\n{END}");
         let r = check_gcode(&g, &s());
         assert_eq!(r.errors(), 2, "{r}");
+    }
+
+    #[test]
+    fn arc_length_follows_direction() {
+        let from = [1.0, 0.0, 0.0];
+        let to = [0.0, 1.0, 0.0];
+        let q = std::f64::consts::FRAC_PI_2;
+        // Counter-clockwise from +X to +Y is a quarter turn, clockwise three.
+        assert!((arc_length(from, to, Some(-1.0), Some(0.0), false) - q).abs() < 1e-9);
+        assert!((arc_length(from, to, Some(-1.0), Some(0.0), true) - 3.0 * q).abs() < 1e-9);
+        assert!((arc_length(from, from, Some(-1.0), Some(0.0), false) - 4.0 * q).abs() < 1e-9);
     }
 }

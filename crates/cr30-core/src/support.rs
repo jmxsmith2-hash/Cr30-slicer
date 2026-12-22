@@ -123,6 +123,8 @@ pub fn generate(all: &[LayerSlice], ov: &[Shapes], s: &Settings, t: &BeltTransfo
 fn generate_grid(slices: &[LayerSlice], ov: &[Shapes], s: &Settings, t: &BeltTransform) -> Vec<SupportLayer> {
     let n = slices.len();
     let p = &s.process;
+    let w = p.line_width;
+    let m_contact = p.support_interface_layers.max(1) as usize;
     let clip = rect(0.0, 0.0, s.printer.bed_width, s.printer.gantry_travel);
 
     // Propagate downward (towards the start of the print).
@@ -132,13 +134,17 @@ fn generate_grid(slices: &[LayerSlice], ov: &[Shapes], s: &Settings, t: &BeltTra
         let vshift = if i + 1 < n { layer_vshift(slices, t, i + 1) } else { 0.0 };
         let mut here = geom::translate(&carry, 0.0, -vshift);
         let mut printable = Vec::new();
+        let contact = if here.is_empty() { Vec::new() } else { contact_zone(slices, ov, t, i, m_contact, w) };
+        if !contact.is_empty() {
+            // Hold up the next layers where they are actually laid down.
+            here = geom::union(&here, &contact);
+        }
         if !here.is_empty() {
             // The column stops where it runs into the part itself...
             here = geom::difference(&here, &slices[i].shapes);
             here = geom::intersection(&here, &clip);
-            // ...but only keeps an XY gap from the part where it is printed.
-            let keepout = geom::offset(&slices[i].shapes, p.support_xy_gap);
-            printable = geom::difference(&here, &keepout);
+            // ...and keeps a side gap from it, except where it holds it up.
+            printable = geom::difference(&here, &keepout(&slices[i].shapes, &contact, p.support_xy_gap, w));
         }
         // Print only areas big enough for a line; carry everything downward.
         let printable = geom::opening(&printable, p.line_width * 0.4);
@@ -160,9 +166,38 @@ fn generate_grid(slices: &[LayerSlice], ov: &[Shapes], s: &Settings, t: &BeltTra
     split_interface(slices, ov, support, s, t)
 }
 
-/// Shift of a world-vertical line from layer `i + k` back to layer `i`.
-fn drop_between(slices: &[LayerSlice], t: &BeltTransform, i: usize, k: usize) -> f64 {
-    t.vertical_shift_dz(slices[i + k].z - slices[i].z)
+/// Where the next layers' overhangs will rest on layer `i`: each overhang of
+/// layers `i+1..=i+m`, carried back along the layer normal (where the plastic
+/// is actually laid onto) and straight down (where the column runs).
+///
+/// On a tilted layer a curved underside grows a little outward every layer,
+/// right next to the part. A side gap there would leave each new ring hanging
+/// in the air, so supports come right up to the part inside this zone.
+fn contact_zone(slices: &[LayerSlice], ov: &[Shapes], t: &BeltTransform, i: usize, m: usize, w: f64) -> Shapes {
+    let n = slices.len();
+    let mut parts: Vec<Shapes> = Vec::new();
+    for k in 1..=m.max(1) {
+        if i + k >= n || ov[i + k].is_empty() {
+            continue;
+        }
+        let dz = slices[i + k].z - slices[i].z;
+        parts.push(geom::translate(&ov[i + k], 0.0, -t.normal_shift_dz(dz)));
+        parts.push(geom::translate(&ov[i + k], 0.0, -t.vertical_shift_dz(dz)));
+    }
+    if parts.is_empty() {
+        return Vec::new();
+    }
+    geom::offset(&geom::union_all(&parts), w * 0.5)
+}
+
+/// Side clearance between support and the part on layer `i`: the full gap,
+/// except a hairline where the next layers rest on the support.
+fn keepout(part: &Shapes, contact: &Shapes, gap: f64, w: f64) -> Shapes {
+    let tight = geom::offset(part, (w * 0.2).min(gap));
+    if contact.is_empty() {
+        return geom::union(&tight, &geom::offset(part, gap));
+    }
+    geom::union(&tight, &geom::difference(&geom::offset(part, gap), contact))
 }
 
 /// Interface (dense roof) directly under an overhang, within N layers.
@@ -182,14 +217,8 @@ fn split_interface(
             if support[i].is_empty() || m == 0 {
                 return SupportLayer { body: support[i].clone(), interface: Vec::new() };
             }
-            let mut near: Vec<Shapes> = Vec::new();
-            for k in 1..=m {
-                if i + k < n && !ov[i + k].is_empty() {
-                    near.push(geom::translate(&ov[i + k], 0.0, -drop_between(slices, t, i, k)));
-                }
-            }
-            let near = geom::union_all(&near);
-            let interface = geom::intersection(&support[i], &geom::offset(&near, p.line_width));
+            let near = contact_zone(slices, ov, t, i, m, p.line_width);
+            let interface = geom::intersection(&support[i], &geom::offset(&near, p.line_width * 0.5));
             let body = geom::difference(&support[i], &interface);
             SupportLayer { body, interface }
         })
@@ -284,37 +313,54 @@ mod tree {
         let r_tip = (p.tree_tip_diameter * 0.5).max(w);
         let r_max = (p.tree_max_diameter * 0.5).max(r_tip);
         let spacing = p.tree_tip_spacing.max(w * 2.0);
+        // Under the roof the tips are closer, so its lines bridge short gaps.
+        let roof_spacing = spacing.min(2.5).max(w * 2.0);
         let lean = p.tree_branch_angle.clamp(0.0, 75.0).to_radians().tan();
         let gap = p.support_xy_gap;
         let clip = rect(0.0, 0.0, s.printer.bed_width, s.printer.gantry_travel);
         let m_roof = p.support_interface_layers as usize;
-        let radius = |age: u32, vshift: f64| (r_tip + age as f64 * vshift * t.sin * 0.08).min(r_max);
+        let radius = |age: u32, vshift: f64| (r_tip + age as f64 * vshift * t.sin * 0.04).min(r_max);
 
         let mut nodes: Vec<Node> = Vec::new();
         let mut body: Vec<Shapes> = vec![Vec::new(); n];
         let mut roof: Vec<Shapes> = vec![Vec::new(); n];
         for i in (0..n).rev() {
             let vshift = if i + 1 < n { layer_vshift(all, t, i + 1) } else { 0.0 };
-            let max_move = vshift * t.sin * lean;
             let keep = if all[i].shapes.is_empty() {
                 None
             } else {
                 Some(EdgeGrid::new(&geom::offset(&all[i].shapes, gap), 2.0))
             };
-            // 1. drop every branch to this layer
+            let ns = if i + 1 < n { t.normal_shift_dz(all[i + 1].z - all[i].z) } else { 0.0 };
+            // How far a branch may move per layer, measured against the layer
+            // it is printed onto (along the layer normal): half a line, so each
+            // ring still sits on the ring below. Straight down in the world
+            // would use almost all of that on a 45° belt, so branches drop a
+            // little less steeply and leaning, merging and steering share the rest.
+            let budget = w * 0.5;
+            // Keep a margin: right at the limit a ring overhangs the one below
+            // by half its width.
+            let down = [0.0, -(vshift - ns).min(budget * 0.6)];
+            let lean_max = (vshift * t.sin * lean).min(budget);
+            let clamp = |d: Point| {
+                let l = (d[0] * d[0] + d[1] * d[1]).sqrt();
+                if l > budget { [d[0] / l * budget, d[1] / l * budget] } else { d }
+            };
+            // 1. carry every branch to this layer along the layer normal
             for nd in &mut nodes {
-                nd.p[1] -= vshift;
+                nd.p[1] -= ns;
                 nd.age += 1;
             }
-            // 2. lean towards the nearest neighbour; merge when close
-            if nodes.len() > 1 && max_move > 0.0 {
+            // 2. each branch's move: as near straight down as allowed, leaning
+            //    towards its nearest neighbour
+            let mut want: Vec<Point> = vec![clamp(down); nodes.len()];
+            if nodes.len() > 1 && lean_max > 0.0 {
                 let cell = 8.0f64.max(spacing * 2.0);
                 let key = |q: Point| ((q[0] / cell).floor() as i64, (q[1] / cell).floor() as i64);
                 let mut grid: HashMap<(i64, i64), Vec<usize>> = HashMap::default();
                 for (k, nd) in nodes.iter().enumerate() {
                     grid.entry(key(nd.p)).or_default().push(k);
                 }
-                let mut target: Vec<Option<usize>> = vec![None; nodes.len()];
                 for (k, nd) in nodes.iter().enumerate() {
                     let (cx, cy) = key(nd.p);
                     let mut best = (f64::MAX, None);
@@ -332,27 +378,55 @@ mod tree {
                             }
                         }
                     }
-                    target[k] = best.1;
-                }
-                let old: Vec<Node> = nodes.clone();
-                for (k, nd) in nodes.iter_mut().enumerate() {
-                    if let Some(o) = target[k] {
-                        let q = old[o].p;
-                        let d = geom::dist(nd.p, q);
-                        let step = (d * 0.5).min(max_move);
+                    if let (d, Some(o)) = best {
                         if d > 1e-9 {
-                            let np = [nd.p[0] + (q[0] - nd.p[0]) / d * step, nd.p[1] + (q[1] - nd.p[1]) / d * step];
-                            if !collides(keep.as_ref(), np, radius(nd.age, vshift)) {
-                                nd.p = np;
-                            }
+                            let q = nodes[o].p;
+                            let step = (d * 0.5).min(lean_max);
+                            want[k] = clamp([down[0] + (q[0] - nd.p[0]) / d * step, down[1] + (q[1] - nd.p[1]) / d * step]);
                         }
                     }
                 }
-                // merge nodes closer than half a tip radius
+            }
+            // 3. move, steering around the part; a branch that can't get past
+            //    it within the budget rests on it
+            let keep_ref = keep.as_ref();
+            nodes = nodes
+                .into_iter()
+                .zip(want)
+                .filter_map(|(mut nd, d)| {
+                    let r = radius(nd.age, vshift);
+                    let at = |d: Point| [nd.p[0] + d[0], nd.p[1] + d[1]];
+                    if !collides(keep_ref, at(d), r) {
+                        nd.p = at(d);
+                        return Some(nd);
+                    }
+                    let mut best: Option<(f64, Point)> = None;
+                    for frac in [1.0, 0.5, 0.0] {
+                        for k in 0..12 {
+                            let a = k as f64 / 12.0 * std::f64::consts::TAU;
+                            let c = [a.cos() * budget * frac, a.sin() * budget * frac];
+                            let q = at(c);
+                            if !collides(keep_ref, q, r) {
+                                let cost = geom::dist(c, d);
+                                if best.is_none_or(|b| cost < b.0) {
+                                    best = Some((cost, q));
+                                }
+                            }
+                        }
+                    }
+                    best.map(|(_, q)| {
+                        nd.p = q;
+                        nd
+                    })
+                })
+                .collect();
+            // 4a. branches that have met become one; the survivor stays put so
+            //     the ring above still sits on it
+            if nodes.len() > 1 {
+                let mcell = budget * 1.5;
+                let mkey = |q: Point| ((q[0] / mcell).floor() as i64, (q[1] / mcell).floor() as i64);
                 let mut merged: Vec<Node> = Vec::with_capacity(nodes.len());
                 let mut mgrid: HashMap<(i64, i64), Vec<usize>> = HashMap::default();
-                let mcell = r_tip.max(0.5);
-                let mkey = |q: Point| ((q[0] / mcell).floor() as i64, (q[1] / mcell).floor() as i64);
                 'outer: for nd in nodes.drain(..) {
                     let (cx, cy) = mkey(nd.p);
                     for dx in -1..=1 {
@@ -361,7 +435,6 @@ mod tree {
                                 for &o in v {
                                     if geom::dist(merged[o].p, nd.p) < mcell {
                                         let m = &mut merged[o];
-                                        m.p = [(m.p[0] + nd.p[0]) * 0.5, (m.p[1] + nd.p[1]) * 0.5];
                                         m.age = m.age.max(nd.age) + 2;
                                         continue 'outer;
                                     }
@@ -374,41 +447,15 @@ mod tree {
                 }
                 nodes = merged;
             }
-            // 3. steer around the part; branches that cannot get past it rest on it
-            if keep.is_some() {
-                nodes.retain_mut(|nd| {
-                    let r = radius(nd.age, vshift);
-                    if !collides(keep.as_ref(), nd.p, r) {
-                        return true;
-                    }
-                    for mult in [1.0, 2.0, 3.0] {
-                        for k in 0..12 {
-                            let a = k as f64 / 12.0 * std::f64::consts::TAU;
-                            let q = [nd.p[0] + a.cos() * max_move * mult, nd.p[1] + a.sin() * max_move * mult];
-                            if !collides(keep.as_ref(), q, r) {
-                                nd.p = q;
-                                return true;
-                            }
-                        }
-                    }
-                    false
-                });
-            }
             // 4. branches below the belt are done
             nodes.retain(|nd| nd.p[1] > -radius(nd.age, vshift) * 0.5);
 
             // 5. this layer's support: roof under recent overhangs + branch circles
-            let mut roof_parts: Vec<Shapes> = Vec::new();
-            for k in 1..=m_roof {
-                if i + k < n && !ov[i + k].is_empty() {
-                    roof_parts.push(geom::translate(&ov[i + k], 0.0, -drop_between(all, t, i, k)));
-                }
-            }
-            let keepout = geom::offset(&all[i].shapes, gap);
-            if !roof_parts.is_empty() {
-                let r = geom::union_all(&roof_parts);
-                let r = geom::intersection(&geom::difference(&geom::offset(&r, w * 0.5), &keepout), &clip);
-                roof[i] = geom::opening(&r, w * 0.4);
+            let contact = if m_roof > 0 { contact_zone(all, ov, t, i, m_roof, w) } else { Vec::new() };
+            let keepout = keepout(&all[i].shapes, &contact, gap, w);
+            if !contact.is_empty() {
+                let r = geom::intersection(&geom::difference(&contact, &keepout), &clip);
+                roof[i] = geom::opening(&r, w * 0.3);
             }
             if !nodes.is_empty() {
                 let circles: Vec<Vec<Point>> = nodes.iter().map(|nd| circle(nd.p, radius(nd.age, vshift))).collect();
@@ -418,13 +465,25 @@ mod tree {
                 body[i].retain(|sh| geom::shapes_area(&vec![sh.clone()]) > w * w * 0.5);
             }
 
-            // 6. new tips under this layer's overhangs
+            // 6. new tips under this layer's roof (it bridges between them) and
+            //    under any overhang the roof doesn't cover
+            // Specks smaller than the minimum support area get no branch, as
+            // with grid supports.
+            let big = |sh: &Shapes| -> Shapes {
+                sh.iter().filter(|x| geom::shapes_area(&vec![(*x).clone()]) >= p.support_min_area).cloned().collect()
+            };
+            let mut tips: Vec<Point> = Vec::new();
+            if !roof[i].is_empty() {
+                tips.extend(tip_points(&big(&roof[i]), roof_spacing));
+            }
             if !ov[i].is_empty() {
-                for q in tip_points(&ov[i], spacing) {
-                    let near = nodes.iter().any(|nd| geom::dist(nd.p, q) < spacing * 0.6);
-                    if !near {
-                        nodes.push(Node { p: q, age: 0 });
-                    }
+                let bare = if roof[i].is_empty() { ov[i].clone() } else { geom::difference(&ov[i], &roof[i]) };
+                tips.extend(tip_points(&big(&bare), spacing));
+            }
+            for q in tips {
+                let near = nodes.iter().any(|nd| geom::dist(nd.p, q) < roof_spacing * 0.6);
+                if !near && !collides(keep.as_ref(), q, r_tip) {
+                    nodes.push(Node { p: q, age: 0 });
                 }
             }
         }

@@ -256,7 +256,16 @@ fn support_paths(s: &Settings, sup: &SupportLayer, i: usize) -> Vec<ExtrusionPat
         }
     }
     if !sup.interface.is_empty() {
-        let region = geom::offset(&sup.interface, -w * 0.5);
+        // A loop round each interface area first: contact areas are often thin
+        // strips along the part's edge, too narrow for straight fill lines,
+        // and the loop is what the part's next line lands on.
+        let rim = geom::offset(&sup.interface, -w * 0.5);
+        for c in rim.iter().flatten() {
+            if c.len() >= 3 && geom::contour_length(c, true) > w * 4.0 {
+                sp.push(ExtrusionPath::new(Role::SupportInterface, c.clone(), true, w));
+            }
+        }
+        let region = geom::offset(&sup.interface, -w * 1.4);
         for l in infill::rectilinear(&region, 0.0, w / 0.75, true) {
             sp.push(ExtrusionPath::new(Role::SupportInterface, l, false, w));
         }

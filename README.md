@@ -13,9 +13,12 @@ works in belt space from the start:
 - **Belt-aware supports.** Overhangs are measured against the layer they are printed
   onto, but support columns drop *straight down* onto the belt, and they are printed
   before the part reaches them on the belt. Ceilings that run along the belt print
-  without support; only their floating leading edge is held up. Choose **grid** supports
-  (sturdy) or **tree** supports (branches that merge on the way to the belt and steer
-  around the part: less plastic, smaller scars).
+  without support; only their floating leading edge is held up. Support reaches right up
+  to the edge of an overhang that grows each layer (the XY gap only applies beside the
+  part, not under it), and every support line lands on the layer below. Choose **grid**
+  supports (sturdy) or **tree** supports (branches that merge on the way to the belt and
+  steer around the part: less plastic, smaller scars). Each branch ring sits within half
+  a line of the ring below it, so branches never print on air.
 - **Painting.** Paint on the model with a brush: support **enforcers** and **blockers**
   (enforced areas get support even with automatic supports off), **seam here** / **no
   seam** areas, and **fine layers** (the painted heights print with thin layers, the rest
