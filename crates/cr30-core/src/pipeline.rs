@@ -180,11 +180,27 @@ pub fn arrange_copies(mesh: &Mesh, copies: u32, gap: f64) -> Mesh {
     out
 }
 
-/// Why a model can't be printed at all, if it can't: wider than the belt or
-/// taller than the gantry reaches. Slicing refuses these instead of writing
-/// G-code that would run off the belt or into the gantry.
+/// The longest single part, mm along the belt. The belt never ends, but
+/// nothing real is this long: a model that is usually has the wrong units
+/// (micrometres) or a stray point far away, and slicing it would mean
+/// millions of layers.
+pub const MAX_PART_LENGTH: f64 = 5_000.0;
+/// The longest whole print, copies included, mm along the belt.
+pub const MAX_RUN_LENGTH: f64 = 30_000.0;
+
+/// Why a model can't be printed at all, if it can't: wider than the belt,
+/// taller than the gantry reaches, or absurdly long. Slicing refuses these
+/// instead of writing G-code that would run off the belt or into the
+/// gantry.
 pub fn fit_error(mesh: &Mesh, s: &Settings) -> Option<String> {
     let b = mesh.bounds();
+    if b.max[1] - b.min[1] > MAX_PART_LENGTH {
+        return Some(format!(
+            "is {:.1} m long along the belt; nothing that long is printable. Check the file's units \
+             (micrometres?) or look for a stray point far from the rest.",
+            (b.max[1] - b.min[1]) / 1000.0
+        ));
+    }
     let t = BeltTransform::new(s.printer.gantry_angle);
     let max_h = s.printer.gantry_travel * t.sin;
     if b.min[0] < -0.01 || b.max[0] > s.printer.bed_width + 0.01 {
@@ -219,6 +235,12 @@ pub fn check_fits(mesh: &Mesh, s: &Settings) -> Vec<String> {
     let b = mesh.bounds();
     let t = BeltTransform::new(s.printer.gantry_angle);
     let max_h = s.printer.gantry_travel * t.sin;
+    if b.max[1] - b.min[1] > MAX_PART_LENGTH {
+        w.push(format!(
+            "Model is {:.1} m long along the belt: check the file's units (micrometres?) or for a stray point far away.",
+            (b.max[1] - b.min[1]) / 1000.0
+        ));
+    }
     if b.min[0] < -0.01 || b.max[0] > s.printer.bed_width + 0.01 {
         w.push(format!(
             "Model is outside the belt width (X {:.1}..{:.1}, belt is 0..{:.0} mm).",
@@ -288,6 +310,19 @@ pub fn slice_plate(plate: &Plate, s: &Settings, progress: Progress) -> Result<Sl
             eprintln!("[{:>7.1} ms] {label}", t0.elapsed().as_secs_f64() * 1000.0);
         }
     };
+    // Check the run's length before making the copies (thousands of copies
+    // of a big model would fill memory first).
+    if let Some(b) = plate.bounds() {
+        let n = s.process.copies.max(1) as f64;
+        let run = b.size()[1] * n + s.process.copy_gap * (n - 1.0);
+        if run > MAX_RUN_LENGTH && b.size()[1] <= MAX_PART_LENGTH {
+            return Err(format!(
+                "The plate runs {:.1} m along the belt (copies included); the limit is {:.0} m. Use fewer copies.",
+                run / 1000.0,
+                MAX_RUN_LENGTH / 1000.0
+            ));
+        }
+    }
     let plate = plate.with_copies(s.process.copies, s.process.copy_gap);
     let objects: Vec<&PlateObject> = plate.objects.iter().filter(|o| !o.mesh.triangles.is_empty()).collect();
     if objects.is_empty() {
@@ -298,6 +333,17 @@ pub fn slice_plate(plate: &Plate, s: &Settings, progress: Progress) -> Result<Sl
             let name = if o.name.is_empty() { "The model" } else { o.name.as_str() };
             return Err(format!("{name} {e}"));
         }
+    }
+    let (lo, hi) = objects.iter().fold((f64::MAX, f64::MIN), |(lo, hi), o| {
+        let b = o.mesh.bounds();
+        (lo.min(b.min[1]), hi.max(b.max[1]))
+    });
+    if hi - lo > MAX_RUN_LENGTH {
+        return Err(format!(
+            "The plate runs {:.1} m along the belt; the limit is {:.0} m. Move the objects closer together.",
+            (hi - lo) / 1000.0,
+            MAX_RUN_LENGTH / 1000.0
+        ));
     }
     let t = BeltTransform::new(s.printer.gantry_angle);
     let mut warnings = Vec::new();
@@ -609,6 +655,28 @@ pub fn slice_plate(plate: &Plate, s: &Settings, progress: Progress) -> Result<Sl
 
 #[cfg(test)]
 mod tests {
+    /// A stray point 668 m down the belt (a real mangled STL) once made the
+    /// slicer plan millions of layers and abort on a 28 GB allocation. Too
+    /// long a part, or too many copies, is now refused up front.
+    #[test]
+    fn absurd_lengths_are_refused() {
+        use super::*;
+        let s = Settings::default();
+        let mut m = Mesh::cube([12.0, 12.0, 8.0]);
+        m.vertices.push([12.0, 668_387.0, 0.0]);
+        let n = m.vertices.len() as u32 - 1;
+        m.triangles.push([1, 2, n]);
+        m.place_on_belt(s.printer.bed_width);
+        let e = slice(&m, &s, &|_, _| {}).err().expect("must refuse");
+        assert!(e.contains("668.4 m long") && e.contains("units"), "{e}");
+        let mut many = s.clone();
+        many.process.copies = 5000;
+        let mut c = Mesh::cube([20.0, 20.0, 10.0]);
+        c.place_on_belt(s.printer.bed_width);
+        let e = slice(&c, &many, &|_, _| {}).err().expect("must refuse");
+        assert!(e.contains("fewer copies"), "{e}");
+    }
+
     use super::*;
     use crate::paths::Role;
 

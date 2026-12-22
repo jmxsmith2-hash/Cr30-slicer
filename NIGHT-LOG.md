@@ -473,3 +473,26 @@ panel width (they were text-width).
   benefits, then re-arranges the plate, as one undo step; says how many were turned and
   whether any are too big every way round. Tried in the app with a T-shape, the ramp and
   the overhang part: all three turned and the plate re-arranged.
+
+## 18:15 UTC: fuzzing the file loaders found a crash
+
+New test file `fuzz_inputs.rs`: thousands of mangled versions of good STL (binary and
+text), OBJ, 3MF and G-code files (bytes flipped, cut short, chunks dropped or
+repeated, "nan"/"1e308" spliced in, pure garbage) go through the loaders, repair, the
+G-code preview importer and the self-check. Not one crash in ~12,000 files.
+
+A second test takes the mangled meshes that still load **all the way through slicing**
+and the self-check. A long run (6,000 meshes) found a real crash. A 690-byte STL with one
+vertex flipped to 668 m down the belt made the slicer plan millions of layers and
+abort on a 28 GB allocation. In the app that would close the window with no message.
+Wrong units (a model in micrometres) would do the same.
+
+**Fix:** a single part longer than 5 m along the belt, or a whole run (copies included)
+longer than 30 m, is refused up front with a message pointing at units or a stray
+point. The run check comes before the copies are made, so `--copies 100000` can't fill
+memory first. The app also warns on load, before you slice.
+
+After the fix: 6,000 meshes (seed 77) gave 2,286 sliced and 455 refused, and 8,000
+(seed 4242) gave 2,852 sliced and 615 refused. No crashes, and every sliced one passed
+its G-code self-check. The default test runs 240 (2 s); `FUZZ_N` and `FUZZ_SEED` set a
+long run.
