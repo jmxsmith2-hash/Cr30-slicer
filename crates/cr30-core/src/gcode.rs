@@ -438,7 +438,10 @@ impl<'a> Writer<'a> {
         }
         if let Some((amp, _)) = wave {
             // Tells the self-check that the belt runs back on purpose, by at most this much.
-            self.line(&format!(";WAVY A={:.4}", amp * lz.zsign.abs()));
+            // Rounded up, plus the rounding of the Z values themselves, so the
+            // deepest dip is never read as going past it.
+            let a = (amp * lz.zsign.abs() * 1e4).ceil() / 1e4 + 1e-4;
+            self.line(&format!(";WAVY A={a:.4}"));
         }
         let arcs = s.printer.arc_fitting && path.role != Role::Ironing && segs.len() >= 3 && wave.is_none();
         let mut cur_f = -1.0;

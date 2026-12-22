@@ -401,29 +401,48 @@ fn braces(levels: &[HashMap<usize, Node>], model: &Model, lean: &Lean, gap: f64,
 
 /// Sweep the skeleton with a ball and cut it with every layer plane.
 fn cut(rods: &[Rod], slices: &[LayerSlice], t: &BeltTransform) -> Vec<Vec<Vec<Point>>> {
+    // A rod whose radius changes linearly is a convex solid (the hull of the
+    // balls at its ends), so each layer cuts it in one convex outline: the
+    // hull of the circles the balls along it leave in that layer. The flare at
+    // the belt bends the radius, so rods are split where it starts.
     let found: Vec<Vec<(usize, Vec<Point>)>> = rods
         .par_iter()
         .map(|rod| {
+            let mut pieces = vec![(rod.a, rod.ra, rod.b, rod.rb)];
+            let (za, zb) = (rod.a[2], rod.b[2]);
+            if (za - FLARE_HEIGHT) * (zb - FLARE_HEIGHT) < 0.0 {
+                let f = (FLARE_HEIGHT - za) / (zb - za);
+                let (m, rm) = (lerp(rod.a, rod.b, f), rod.ra + (rod.rb - rod.ra) * f);
+                pieces = vec![(rod.a, rod.ra, m, rm), (m, rm, rod.b, rod.rb)];
+            }
             let mut out = Vec::new();
-            let n = (len(sub(rod.b, rod.a)) / (rod.ra.min(rod.rb) * 0.3).max(0.15)).ceil().max(1.0) as usize;
-            for k in 0..=n {
-                let f = k as f64 / n as f64;
-                let c = lerp(rod.a, rod.b, f);
-                let r = rod.ra + (rod.rb - rod.ra) * f + (FLARE_HEIGHT - c[2].max(0.0)).max(0.0) * FLARE;
-                let m = t.world_to_machine(c);
-                let reach = r / t.sin;
-                let first = slices.partition_point(|l| l.z < m[2] - reach);
-                for (i, l) in slices.iter().enumerate().skip(first) {
-                    if l.z > m[2] + reach {
-                        break;
-                    }
-                    let dz = m[2] - l.z;
-                    let rr = (r * r - (dz * t.sin).powi(2)).max(0.0).sqrt();
-                    let y = m[1] - t.normal_shift_dz(dz);
-                    if rr > 0.15 && y + rr > 0.0 {
-                        out.push((i, circle([m[0], y], rr)));
+            for (a, ra, b, rb) in pieces {
+                let mut per_layer: Vec<(usize, Vec<Point>)> = Vec::new();
+                let n = (len(sub(b, a)) / (ra.min(rb) * 0.3).max(0.15)).ceil().max(1.0) as usize;
+                for k in 0..=n {
+                    let f = k as f64 / n as f64;
+                    let c = lerp(a, b, f);
+                    let r = ra + (rb - ra) * f + (FLARE_HEIGHT - c[2].max(0.0)).max(0.0) * FLARE;
+                    let m = t.world_to_machine(c);
+                    let reach = r / t.sin;
+                    let first = slices.partition_point(|l| l.z < m[2] - reach);
+                    for (i, l) in slices.iter().enumerate().skip(first) {
+                        if l.z > m[2] + reach {
+                            break;
+                        }
+                        let dz = m[2] - l.z;
+                        let rr = (r * r - (dz * t.sin).powi(2)).max(0.0).sqrt();
+                        let y = m[1] - t.normal_shift_dz(dz);
+                        if rr > 0.15 && y + rr > 0.0 {
+                            let pts = circle([m[0], y], rr);
+                            match per_layer.iter_mut().find(|e| e.0 == i) {
+                                Some(e) => e.1.extend(pts),
+                                None => per_layer.push((i, pts)),
+                            }
+                        }
                     }
                 }
+                out.extend(per_layer.into_iter().map(|(i, pts)| (i, geom::convex_hull(&pts))).filter(|(_, h)| h.len() >= 3));
             }
             out
         })

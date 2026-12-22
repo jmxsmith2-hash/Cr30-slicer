@@ -82,3 +82,36 @@ blocker or turn the part.
 
 Possible follow-up: a warning in the app when support stands inside a cavity with a
 narrow opening.
+
+## 06:30 UTC: option sweep, a wavy-infill bug, faster tree cutting
+
+**Option sweep.** I slice the test models with random combinations of every CLI
+option and run each result through the self-check. There were 320 runs: supports,
+trees, adaptive, arcs, Marlin, scarf, fuzzy, wavy, brims, presets, materials, extreme
+infill/walls/layers, copies, rotations, scales and every infill pattern. The only
+real failure is the one below. Everything else passed, or was correctly refused for
+being too big for the printer.
+
+**Bug fixed: wavy infill could look like the belt running backwards.** The
+`;WAVY A=` note tells the self-check how far the belt may dip back. It rounded the
+amplitude to 4 decimals, sometimes down. Together with the rounding of the Z values,
+the deepest dip could read as 0.002–0.003 mm past the limit, so the self-check
+failed. It showed on the torus with wavy infill, with or without copies, on both
+firmwares. The printed path was always right; only the stated limit was short.
+
+- Fix: the amplitude is rounded up, plus 0.0001 for the Z rounding.
+- New test `wavy_infill_passes_the_self_check`: four layer heights, Marlin with a
+  calibrated belt scale, and a check that the stated amplitude is never below the
+  real one. It fails without the fix.
+
+**Tree supports: faster cutting into layers.** A rod whose radius changes linearly is a
+convex solid. So each layer now gets one convex outline per rod (the hull of its
+circles), instead of dozens of overlapping circles to union. Rods are split where the
+foot flare starts, which keeps every piece convex.
+
+- The support table comes out identical to the old code.
+- Best of 3, back to back: the T is 30% faster (0.59 → 0.42 s), the sphere 10%
+  (1.28 → 1.16 s), the torus unchanged.
+- The earlier "trees are twice as slow" was mostly the background sweep competing
+  for CPU.
+- New `geom::convex_hull`, with a unit test.

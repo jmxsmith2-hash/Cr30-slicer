@@ -796,6 +796,34 @@ mod tests {
     }
 
     #[test]
+    fn wavy_infill_passes_the_self_check() {
+        // Rounding once let the deepest dip read as running the belt back.
+        let mut m = Mesh::cylinder(14.0, 24.0, 48);
+        m.place_on_belt(200.0);
+        for (layer, marlin) in [(0.2, false), (0.16, true), (0.28, false), (0.12, false)] {
+            let mut s = Settings::default();
+            s.process.wavy_infill = true;
+            s.process.layer_height = layer;
+            if marlin {
+                s.printer.firmware = crate::settings::Firmware::Marlin;
+                s.printer.belt_scale = 1.0137;
+            }
+            let r = slice(&m, &s, &|_, _| {}).unwrap();
+            assert!(r.gcode.contains(";WAVY A="));
+            let rep = crate::check::check_gcode(&r.gcode, &s);
+            assert!(rep.passed(), "layer {layer}, marlin {marlin}: {rep}");
+            // The stated wave height is never less than the real one (it once
+            // rounded down, and the deepest dip read as running the belt back).
+            let step = r.layers[r.layers.len() / 2].step;
+            let real = s.process.wavy_infill_amplitude * step * s.printer.belt_scale;
+            for a in r.gcode.lines().filter_map(|l| l.strip_prefix(";WAVY A=")) {
+                let a: f64 = a.parse().unwrap();
+                assert!(a >= real, "stated wave {a} under the real {real:.6}");
+            }
+        }
+    }
+
+    #[test]
     fn models_off_the_belt_are_refused() {
         let s = Settings::default();
         let mut wide = Mesh::cube([230.0, 10.0, 10.0]);

@@ -108,6 +108,30 @@ pub fn simplify_shapes(s: &Shapes, tol: f64) -> Shapes {
         .collect()
 }
 
+/// Convex hull of points (counter-clockwise, no repeated end point).
+pub fn convex_hull(pts: &[Point]) -> Vec<Point> {
+    let mut p: Vec<Point> = pts.to_vec();
+    p.sort_by(|a, b| a[0].total_cmp(&b[0]).then(a[1].total_cmp(&b[1])));
+    p.dedup_by(|a, b| (a[0] - b[0]).abs() < 1e-12 && (a[1] - b[1]).abs() < 1e-12);
+    if p.len() < 3 {
+        return p;
+    }
+    let cross = |o: Point, a: Point, b: Point| (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]);
+    let mut h: Vec<Point> = Vec::with_capacity(p.len() * 2);
+    for pass in 0..2 {
+        let start = h.len();
+        let it: Box<dyn Iterator<Item = &Point>> = if pass == 0 { Box::new(p.iter()) } else { Box::new(p.iter().rev()) };
+        for &q in it {
+            while h.len() >= start + 2 && cross(h[h.len() - 2], h[h.len() - 1], q) <= 0.0 {
+                h.pop();
+            }
+            h.push(q);
+        }
+        h.pop();
+    }
+    h
+}
+
 /// Morphological opening: shrink then grow. Removes features thinner than 2*d.
 pub fn opening(shapes: &Shapes, d: f64) -> Shapes {
     offset(&offset(shapes, -d), d)
@@ -582,6 +606,14 @@ mod tests {
         let r = g.clip_polyline(&[[-5.0, 5.0], [15.0, 5.0]]);
         assert_eq!(r.len(), 1);
         assert!((dist(r[0][0], r[0][1]) - 10.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn convex_hull_of_a_square_with_inner_points() {
+        let pts = vec![[0.0, 0.0], [2.0, 0.0], [2.0, 2.0], [0.0, 2.0], [1.0, 1.0], [1.0, 0.0], [0.5, 1.5]];
+        let h = convex_hull(&pts);
+        assert_eq!(h.len(), 4);
+        assert!((signed_area(&h) - 4.0).abs() < 1e-12);
     }
 }
 
