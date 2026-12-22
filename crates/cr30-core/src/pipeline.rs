@@ -359,6 +359,10 @@ pub fn slice_plate(plate: &Plate, s: &Settings, progress: Progress) -> Result<Sl
     let z_max = machine.iter().map(|m| m.z_max).fold(f64::MIN, f64::max);
     let lead_step = t.belt_step(p.layer_height);
     let mut lead = if any_support { (max_z * t.cos / t.sin / lead_step).ceil() as usize + 1 } else { 0 };
+    if any_support {
+        // ...and their feet start a little earlier still.
+        lead += ((support::FOOT_REACH + p.tree_max_diameter) / lead_step).ceil() as usize;
+    }
     if let Some((y0, _)) = brim_y {
         // The brim reaches the belt ahead of the part.
         lead = lead.max(((z_min - y0) / lead_step).ceil().max(0.0) as usize);
@@ -467,12 +471,27 @@ pub fn slice_plate(plate: &Plate, s: &Settings, progress: Progress) -> Result<Sl
         plan.par_iter().map(|pl| crate::brim::layer_paths(&brim_region, pl, p.first_layer_width)).collect()
     };
 
+    // Where a brim already covers the belt, supports need no foot of their own.
+    for (l, b) in supports.iter_mut().zip(&brims) {
+        if l.foot.is_empty() || b.is_empty() {
+            continue;
+        }
+        let w = p.line_width;
+        let taken: Shapes = b
+            .iter()
+            .map(|q| {
+                let (a, c) = q.points.iter().fold((f64::MAX, f64::MIN), |m, v| (m.0.min(v[0]), m.1.max(v[0])));
+                vec![vec![[a - w, -1.0], [c + w, -1.0], [c + w, 10.0], [a - w, 10.0]]]
+            })
+            .collect();
+        l.foot = crate::geom::difference(&l.foot, &crate::geom::union_all(&[taken]));
+    }
+
     // Drop leading layers that ended up with nothing to print.
     let first = (0..n)
         .find(|&i| {
             !all[i].shapes.is_empty()
-                || !supports[i].body.is_empty()
-                || !supports[i].interface.is_empty()
+                || !supports[i].is_empty()
                 || brims.get(i).is_some_and(|b| !b.is_empty())
         })
         .unwrap_or(0);

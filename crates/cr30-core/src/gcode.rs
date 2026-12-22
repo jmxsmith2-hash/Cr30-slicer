@@ -197,13 +197,13 @@ impl<'a> Writer<'a> {
         self.retracted = false;
     }
 
-    fn travel(&mut self, to: Point, grid: Option<&EdgeGrid>) {
+    fn travel(&mut self, to: Point, grid: Option<&EdgeGrid>, no_retract_below: f64) {
         let d = dist(self.pos, to);
         if d < 1e-4 {
             return;
         }
         let pr = &self.s.printer;
-        let needs_retract = d > pr.retract_min_travel && {
+        let needs_retract = d > pr.retract_min_travel.max(no_retract_below) && {
             // Skip retraction when the whole move stays inside the part:
             // any ooze lands inside, where nobody sees it.
             match grid {
@@ -600,6 +600,9 @@ fn fit_arc(segs: &[Seg], start: usize, tol: f64) -> Option<ArcFit> {
     best
 }
 
+/// Longest move between supports without a retraction, mm.
+const SUPPORT_HOP: f64 = 6.0;
+
 fn role_speed_accel(s: &Settings, r: Role) -> (f64, f64) {
     let p = &s.process;
     match r {
@@ -799,6 +802,7 @@ pub fn write_gcode(
         let layer_initial = li < s.process.initial_layers as usize;
         let grid = slices.get(li).filter(|sl| !sl.shapes.is_empty()).map(|sl| EdgeGrid::new(&sl.shapes, 4.0));
         let mut last_role: Option<Role> = None;
+        let mut after_support = false;
         for path in &layer.paths {
             if path.points.len() < 2 {
                 continue;
@@ -809,7 +813,12 @@ pub fn write_gcode(
                 last_role = Some(path.role);
             }
             let support_role = matches!(path.role, Role::Support | Role::SupportInterface);
-            w.travel(path.first(), if support_role { None } else { grid.as_ref() });
+            // Short hops from one support to the next need no retraction: a
+            // string between supports does no harm (one across the part would).
+            let over_part = || grid.as_ref().is_some_and(|g| !g.clip_polyline(&[w.pos, path.first()]).is_empty());
+            let hop = if support_role && after_support && !over_part() { SUPPORT_HOP } else { 0.0 };
+            after_support = support_role;
+            w.travel(path.first(), if support_role { None } else { grid.as_ref() }, hop);
             w.unretract();
             // Cooling per feature: bridges and overhangs want more air,
             // support interfaces their own amount.

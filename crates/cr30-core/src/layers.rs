@@ -135,7 +135,7 @@ pub fn build_layer(ctx: &LayerCtx, i: usize) -> LayerPaths {
         out.paths.extend(b.iter().cloned());
     }
     if let Some(sup) = ctx.supports.get(i) {
-        out.paths.extend(support_paths(s, sup, i));
+        out.paths.extend(support_paths(s, &ctx.t, sup, i, z));
     }
 
     let mut islands: Vec<Island> = Vec::new();
@@ -225,29 +225,44 @@ pub fn build_layer(ctx: &LayerCtx, i: usize) -> LayerPaths {
     out
 }
 
-fn support_paths(s: &Settings, sup: &SupportLayer, i: usize) -> Vec<ExtrusionPath> {
+/// Distance between the cross ribs of grid supports along the belt, mm.
+const RIB_SPACING: f64 = 6.0;
+
+fn support_paths(s: &Settings, t: &BeltTransform, sup: &SupportLayer, i: usize, z: f64) -> Vec<ExtrusionPath> {
     let p = &s.process;
     let w = p.line_width;
     let mut sp = Vec::new();
-    if !sup.body.is_empty() {
+    let body = if sup.foot.is_empty() { sup.body.clone() } else { geom::difference(&geom::union(&sup.body, &sup.foot), &sup.interface) };
+    if !body.is_empty() {
         let spacing = infill::spacing_for(p.support_density, w);
+        let mut walls = |inset: f64| {
+            for c in geom::simplify_shapes(&geom::offset(&body, -w * inset), 0.04).iter().flatten() {
+                if c.len() >= 3 && geom::contour_length(c, true) > w * 2.0 {
+                    sp.push(ExtrusionPath::new(Role::Support, c.clone(), true, w));
+                }
+            }
+        };
         match p.support_style {
             SupportStyle::Grid => {
-                let region = geom::offset(&sup.body, -w * 0.5);
+                // Fins up the gantry, a wall round them, and upright ribs
+                // across them, so the fins cannot fold over sideways.
+                walls(0.5);
+                let region = geom::offset(&body, -w * 1.2);
                 for l in infill::rectilinear(&region, FRAC_PI_2, spacing, true) {
+                    sp.push(ExtrusionPath::new(Role::Support, l, false, w));
+                }
+                // An upright rib moves up the gantry by 1/cos θ per mm of belt.
+                let pitch = RIB_SPACING / t.cos;
+                for l in infill::rectilinear_phase(&region, 0.0, pitch, (z / t.cos).rem_euclid(pitch), false) {
                     sp.push(ExtrusionPath::new(Role::Support, l, false, w));
                 }
             }
             SupportStyle::Tree => {
-                // Branches are thin: give each a wall so it stands up, and a
-                // little infill inside the thick trunks.
-                let wall = geom::offset(&sup.body, -w * 0.5);
-                for c in wall.iter().flatten() {
-                    if c.len() >= 3 {
-                        sp.push(ExtrusionPath::new(Role::Support, c.clone(), true, w));
-                    }
-                }
-                let inner = geom::offset(&sup.body, -w * 1.2);
+                // Branches are thin and stand alone: two walls each, which
+                // makes the tips solid, and some infill inside the trunks.
+                walls(0.5);
+                walls(1.4);
+                let inner = geom::offset(&body, -w * 2.1);
                 let angle = if i % 2 == 0 { FRAC_PI_4 } else { -FRAC_PI_4 };
                 for l in infill::rectilinear(&inner, angle, spacing.min(w * 4.0), true) {
                     sp.push(ExtrusionPath::new(Role::Support, l, false, w));
@@ -270,8 +285,37 @@ fn support_paths(s: &Settings, sup: &SupportLayer, i: usize) -> Vec<ExtrusionPat
             sp.push(ExtrusionPath::new(Role::SupportInterface, l, false, w));
         }
     }
+    order_supports(sp)
+}
+
+/// Nearest path next, starting each loop at the point nearest to the nozzle:
+/// the walls of one branch follow each other without a hop.
+fn order_supports(mut paths: Vec<ExtrusionPath>) -> Vec<ExtrusionPath> {
+    let mut out = Vec::with_capacity(paths.len());
     let mut pos = [0.0, 0.0];
-    order_nearest(sp, &mut pos)
+    while !paths.is_empty() {
+        let mut best = (f64::MAX, 0, 0);
+        for (i, p) in paths.iter().enumerate() {
+            let last = p.points.len() - 1;
+            for (j, q) in p.points.iter().enumerate() {
+                if p.closed || j == 0 || j == last {
+                    let d = dist(pos, *q);
+                    if d < best.0 {
+                        best = (d, i, j);
+                    }
+                }
+            }
+        }
+        let mut p = paths.swap_remove(best.1);
+        if p.closed {
+            p.points.rotate_left(best.2);
+        } else if best.2 > 0 {
+            p.reverse();
+        }
+        pos = p.last();
+        out.push(p);
+    }
+    out
 }
 
 fn nearest_point_dist(pts: &[Point], p: Point) -> f64 {

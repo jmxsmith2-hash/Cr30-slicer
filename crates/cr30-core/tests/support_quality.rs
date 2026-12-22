@@ -160,6 +160,8 @@ pub struct Quality {
     pub body_air: f64,
     /// Support plastic, mm of filament.
     pub support_filament: f64,
+    /// Belt covered by supports, mm².
+    pub grip: f64,
     pub layers: usize,
     pub time_s: f64,
 }
@@ -218,6 +220,8 @@ pub fn measure(mesh: &Mesh, s: &Settings) -> Quality {
         for p in l.paths.iter().filter(|p| is_support(p.role)) {
             q.support_filament += p.length() * p.width * l.height / fil_area;
         }
+        let low = geom::intersection(&material(&l.paths, is_support), &vec![vec![vec![[-1e4, 0.0], [1e4, 0.0], [1e4, 0.3], [-1e4, 0.3]]]]);
+        q.grip += geom::shapes_area(&low) / 0.3 * l.step;
     }
     q
 }
@@ -234,14 +238,14 @@ fn settings(style: Option<SupportStyle>) -> Settings {
 #[test]
 #[ignore]
 fn support_quality_table() {
-    println!("{:<22} {:>6} | {:>9} | {:>9} {:>9} {:>9} {:>7} | {:>9} {:>9} {:>9} {:>7}", "shape", "layers", "none:air", "grid:air", "sup air", "body air", "sup mm", "tree:air", "sup air", "body air", "sup mm");
+    println!("{:<22} {:>6} | {:>9} | {:>9} {:>9} {:>9} {:>7} {:>6} | {:>9} {:>9} {:>9} {:>7} {:>6}", "shape", "layers", "none:air", "grid:air", "sup air", "body air", "sup mm", "grip", "tree:air", "sup air", "body air", "sup mm", "grip");
     for (name, m) in shapes() {
         let none = measure(&m, &settings(None));
         let g = measure(&m, &settings(Some(SupportStyle::Grid)));
         let tr = measure(&m, &settings(Some(SupportStyle::Tree)));
         println!(
-            "{:<22} {:>6} | {:>9.1} | {:>9.1} {:>9.1} {:>9.1} {:>7.0} | {:>9.1} {:>9.1} {:>9.1} {:>7.0}",
-            name, none.layers, none.part_air, g.part_air, g.support_air, g.body_air, g.support_filament, tr.part_air, tr.support_air, tr.body_air, tr.support_filament
+            "{:<22} {:>6} | {:>9.1} | {:>9.1} {:>9.1} {:>9.1} {:>7.0} {:>6.0} | {:>9.1} {:>9.1} {:>9.1} {:>7.0} {:>6.0}",
+            name, none.layers, none.part_air, g.part_air, g.support_air, g.body_air, g.support_filament, g.grip, tr.part_air, tr.support_air, tr.body_air, tr.support_filament, tr.grip
         );
     }
 }
@@ -355,5 +359,65 @@ fn vertical_walls_get_no_support() {
                 assert!(q.support_filament < 1.0, "{name} {style:?} at {angle}°: {:.0} mm of support", q.support_filament);
             }
         }
+    }
+}
+
+/// Supports must stand firmly on the belt and be thick enough not to be
+/// knocked over: a real print failed on six bare posts under a 118 mm base.
+#[test]
+fn supports_stand_firmly() {
+    let get = |n: &str| shapes().into_iter().find(|s| s.0 == n).unwrap().1;
+    for style in [SupportStyle::Grid, SupportStyle::Tree] {
+        // the ledge is about 800 mm²; the old trees gripped 5 mm² of belt here
+        let q = measure(&get("vase on a foot"), &settings(Some(style)));
+        assert!(q.grip > 600.0, "{style:?}: supports grip only {:.0} mm² of belt", q.grip);
+        assert!(q.part_air < 0.5 && q.body_air < 5.0, "{style:?}: {:.1} / {:.1} mm³ on air", q.part_air, q.body_air);
+        // inside a cavity supports stand on the model's own floor
+        let q = measure(&get("vase with cone roof"), &settings(Some(style)));
+        assert!(q.support_filament > 100.0, "{style:?}: nothing holds up the roof inside");
+        assert!(q.part_air < 0.5 && q.body_air < 2.0, "{style:?}: {:.1} / {:.1} mm³ on air", q.part_air, q.body_air);
+    }
+}
+
+/// The posts, not only the sheet on top of them, reach every part of a wide
+/// level underside.
+#[test]
+fn posts_stand_under_the_whole_underside() {
+    // a 60 mm table top on one leg
+    let mut m = Mesh::cube([8.0, 8.0, 20.0]);
+    m.translate([26.0, 26.0, 0.0]);
+    let mut top = Mesh::cube([60.0, 60.0, 3.0]);
+    top.translate([0.0, 0.0, 20.0]);
+    m.append(&top);
+    m.place_on_belt(200.0);
+    for style in [SupportStyle::Grid, SupportStyle::Tree] {
+        let r = pipeline::slice(&m, &settings(Some(style)), &|_, _| {}).unwrap();
+        let t = BeltTransform::new(r.gantry_angle);
+        // support plastic halfway up, in world coordinates
+        let mut pts: Vec<[f64; 2]> = Vec::new();
+        for l in &r.layers {
+            for p in l.paths.iter().filter(|p| p.role == Role::Support) {
+                let n = p.points.len();
+                for j in 0..if p.closed { n } else { n - 1 } {
+                    let (a, e) = (p.points[j], p.points[(j + 1) % n]);
+                    let k = geom::dist(a, e).ceil().max(1.0) as usize;
+                    for f in (0..=k).map(|f| f as f64 / k as f64) {
+                        let q = t.machine_to_world([a[0] + (e[0] - a[0]) * f, a[1] + (e[1] - a[1]) * f, r.z_origin + l.z]);
+                        if (q[2] - 14.0).abs() < 1.5 {
+                            pts.push([q[0], q[1]]);
+                        }
+                    }
+                }
+            }
+        }
+        let b = m.bounds();
+        let mut worst = 0.0f64;
+        for i in 0..=11 {
+            for j in 0..=11 {
+                let q = [b.min[0] as f64 + 2.5 + i as f64 * 5.0, b.min[1] as f64 + 2.5 + j as f64 * 5.0];
+                worst = worst.max(pts.iter().map(|p| geom::dist(*p, q)).fold(f64::MAX, f64::min));
+            }
+        }
+        assert!(worst < 12.0, "{style:?}: a spot under the table is {worst:.1} mm from the nearest post");
     }
 }
