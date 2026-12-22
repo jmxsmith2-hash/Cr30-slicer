@@ -171,12 +171,11 @@ fn mangled_meshes_slice_or_are_refused() {
     s.process.layer_height = 0.3;
     s.process.support_enabled = true;
     let (stl, objf) = (stl_bytes(&c), obj(&c));
-    let mut r = Rng(6);
     let (mut sliced, mut refused) = (0, 0);
     // FUZZ_N=5000 for a long run.
     let n: usize = std::env::var("FUZZ_N").ok().and_then(|v| v.parse().ok()).unwrap_or(240);
     let seed: u64 = std::env::var("FUZZ_SEED").ok().and_then(|v| v.parse().ok()).unwrap_or(6);
-    r = Rng(seed);
+    let mut r = Rng(seed);
     for k in 0..n {
         let b = if k % 2 == 0 { mangle(&stl, &mut r) } else { mangle(&objf, &mut r) };
         let loaded = if k % 2 == 0 { Mesh::from_stl_bytes(&b) } else { Mesh::from_obj_bytes(&b) };
@@ -213,4 +212,104 @@ fn mangled_meshes_slice_or_are_refused() {
     }
     eprintln!("{sliced} sliced, {refused} refused");
     assert!(sliced > 50, "only {sliced} sliced");
+}
+
+/// Every number in the settings, as a path into the TOML tree.
+fn numeric_paths(v: &toml::Value, at: &mut Vec<String>, out: &mut Vec<Vec<String>>) {
+    match v {
+        toml::Value::Table(t) => {
+            for (k, x) in t {
+                at.push(k.clone());
+                numeric_paths(x, at, out);
+                at.pop();
+            }
+        }
+        toml::Value::Integer(_) | toml::Value::Float(_) => out.push(at.clone()),
+        _ => {}
+    }
+}
+
+fn set_path(v: &mut toml::Value, path: &[String], x: toml::Value) {
+    let mut cur = v;
+    for k in &path[..path.len() - 1] {
+        cur = cur.get_mut(k.as_str()).unwrap();
+    }
+    *cur.get_mut(path[path.len() - 1].as_str()).unwrap() = x;
+}
+
+/// Slice in a thread so a hang is caught: Ok(Some(errors)) if sliced,
+/// Ok(None) if refused, Err(what) if it crashed or hung.
+fn slice_guarded(m: &Mesh, s: &Settings, secs: u64) -> Result<Option<usize>, String> {
+    let (m, s) = (m.clone(), s.clone());
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let r = catch_unwind(AssertUnwindSafe(|| match cr30_core::pipeline::slice(&m, &s, &|_, _| {}) {
+            Ok(res) => Some(check::check_gcode(&res.gcode, &s).errors()),
+            Err(_) => None,
+        }));
+        let _ = tx.send(r);
+    });
+    match rx.recv_timeout(std::time::Duration::from_secs(secs)) {
+        Ok(Ok(r)) => Ok(r),
+        Ok(Err(_)) => Err("crashed".into()),
+        Err(_) => Err(format!("still running after {secs} s")),
+    }
+}
+
+/// One setting at a time pushed to an extreme (0, negative, tiny, huge,
+/// NaN): the slicer must refuse, or slice G-code that passes its
+/// self-check; never crash or hang. SETTINGS_FUZZ_N for a longer run.
+#[test]
+fn extreme_settings_never_crash_or_hang() {
+    let base = toml::Value::try_from(Settings::default()).unwrap();
+    let mut paths = Vec::new();
+    numeric_paths(&base, &mut Vec::new(), &mut paths);
+    let mut m = Mesh::cube([12.0, 12.0, 6.0]);
+    m.place_on_belt(200.0);
+    let n: usize = std::env::var("SETTINGS_FUZZ_N").ok().and_then(|v| v.parse().ok()).unwrap_or(60);
+    let mut r = Rng(std::env::var("FUZZ_SEED").ok().and_then(|v| v.parse().ok()).unwrap_or(9));
+    let mut bad = Vec::new();
+    let mut accepted = 0;
+    for _ in 0..n {
+        let mut v = base.clone();
+        let mut what = Vec::new();
+        for _ in 0..1 + r.below(2) {
+            let p = &paths[r.below(paths.len())];
+            // Half the time a value no profile should have; otherwise one
+            // across the usual range, so settings the validator accepts get
+            // pushed to their edges together.
+            let x = match (&base_value(&base, p), r.below(2)) {
+                (toml::Value::Integer(_), 0) => {
+                    toml::Value::Integer([0, -1, 1, 1_000_000, i32::MAX as i64][r.below(5)])
+                }
+                (toml::Value::Integer(_), _) => toml::Value::Integer([0, 1, 2, 3, 5, 10, 20, 50, 100][r.below(9)]),
+                (_, 0) => toml::Value::Float([0.0, -1.0, 1e-6, 1e6, 1e12, f64::NAN, f64::INFINITY, -1e6][r.below(8)]),
+                _ => toml::Value::Float(
+                    [0.0, 0.02, 0.05, 0.1, 0.2, 0.3, 0.4, 0.5, 0.8, 1.0, 1.5, 2.0, 5.0, 10.0, 20.0, 50.0, 100.0, 250.0, 1000.0][r.below(19)],
+                ),
+            };
+            what.push(format!("{} = {x}", p.join(".")));
+            set_path(&mut v, p, x);
+        }
+        let Ok(mut s) = v.try_into::<Settings>() else { continue };
+        s.migrate();
+        if s.problems().is_empty() {
+            accepted += 1;
+        }
+        match slice_guarded(&m, &s, 30) {
+            Ok(Some(errors)) if errors > 0 => bad.push(format!("{}: {errors} self-check errors", what.join(", "))),
+            Ok(_) => {}
+            Err(e) => bad.push(format!("{}: {e}", what.join(", "))),
+        }
+    }
+    eprintln!("{accepted} of {n} accepted by the validator");
+    assert!(bad.is_empty(), "{} bad settings:\n{}", bad.len(), bad.join("\n"));
+}
+
+fn base_value(v: &toml::Value, path: &[String]) -> toml::Value {
+    let mut cur = v;
+    for k in path {
+        cur = cur.get(k.as_str()).unwrap();
+    }
+    cur.clone()
 }

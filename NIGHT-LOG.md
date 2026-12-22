@@ -496,3 +496,39 @@ After the fix: 6,000 meshes (seed 77) gave 2,286 sliced and 455 refused, and 8,0
 (seed 4242) gave 2,852 sliced and 615 refused. No crashes, and every sliced one passed
 its G-code self-check. The default test runs 240 (2 s); `FUZZ_N` and `FUZZ_SEED` set a
 long run.
+
+## 18:50 UTC: settings fuzzing: validator, ASA preset, reversed belt
+
+Survey: each of the 98 numeric settings set to 0, -1, 1e-6, 1e6, NaN and inf, one at a
+time, sliced by the CLI under a 3 GB memory cap, 564 runs in all. **75 went wrong:**
+
+- 13 panics (NaN or inf widths inside the geometry library, layer height 0).
+- 7 out-of-memory aborts (line width 1e-6, 1e6 walls).
+- 55 that wrote G-code failing its own self-check (zero speeds giving F0, flow ratio
+  1e6, temperature 0).
+
+**Fix:** `Settings::problems()` checks every number against a wide range. The machine
+limits match the self-check's (220 mm X, 240 mm gantry, 250 °C Klipper / 260 °C Marlin),
+and sizes are scaled to the nozzle (layer height 0.04 mm up to the nozzle size, line widths
+0.5 to 2.5 nozzles). Slicing refuses with the setting named ("Layer height
+(layer_height) is 0; it must be 0.04 to 0.4 mm"). Per-object overrides are checked too,
+and the app shows the problems on the plate before you slice. Survey after the fix: 486
+refused, 77 OK, 0 crashes.
+
+**Real bugs this found in shipped settings:**
+
+1. **The Generic ASA preset asked for 255 °C** on a printer limited to 250 °C, so choosing
+   ASA on the default Klipper setup gave G-code that failed its own self-check. It is
+   now 250 °C (ASA's range is 240–260 °C).
+2. **A reversed belt (`belt_direction = -1`) was broken by the stock start and end G-code.**
+   Their fixed `G1 Z3` and `G1 Z20` rolled the belt *back* into the purge line and the
+   finished part. New placeholders `{purge_advance}` and `{roll_out}` follow the belt's
+   direction and scale. The defaults and all 8 shipped profiles use them, and stored copies
+   of the old defaults are upgraded on load. Normal-belt motion is byte-identical; only the
+   comment spacing changed.
+
+`extreme_settings_never_crash_or_hang` (in `fuzz_inputs.rs`) now changes one or two
+settings at a time, half to values no profile should have and half across the usual
+range, and slices each in a thread with a time limit. 9,000 cases over three seeds: about
+2,100 accepted by the validator, all sliced and passed the self-check, and the rest
+refused.

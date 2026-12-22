@@ -195,6 +195,15 @@ runs `G28 X Y` instead, so it never tries to home the belt. The end G-code turns
 heaters and fan off, lifts the gantry clear of the part, rolls the belt 20 mm forward and
 turns the motors off. Belt moves run at 5 mm/s, the stock limit.
 
+Custom start and end G-code can use these placeholders: `{bed_temp}`, `{nozzle_temp}`,
+`{first_layer_nozzle_temp}`, `{purge_end_x}`, `{park_y}` (end only), and `{purge_advance}` /
+`{roll_out}`, the 3 mm and 20 mm belt moves with the sign flipped if your belt runs the
+other way (`belt_direction = -1`). Use those two instead of a fixed `G1 Z3` or `G1 Z20`.
+
+Settings that can't work, such as a layer height of 0, a NaN, a speed of 0 or a nozzle
+temperature above the hotend's limit, show up as a warning on the plate. Slicing refuses
+them and names the setting and its allowed range, rather than writing broken G-code.
+
 ### 3. A safe first test
 
 1. With the printer idle, **Device** should show it online. Use **Printer setup** to set

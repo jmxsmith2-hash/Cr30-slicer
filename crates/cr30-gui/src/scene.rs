@@ -414,8 +414,17 @@ impl App {
             self.frame_camera();
         }
 
-        // Fit warnings.
-        let mut warns = Vec::new();
+        // Settings that can't work (slicing would refuse), then fit warnings.
+        let mut warns: Vec<String> = self.settings.problems();
+        for o in &self.objects {
+            if !o.overrides.is_empty() {
+                for msg in self.settings.with_overrides(&o.overrides).problems() {
+                    if !warns.contains(&msg) {
+                        warns.push(format!("{}: {msg}", o.name));
+                    }
+                }
+            }
+        }
         for o in &self.objects {
             for msg in cr30_core::pipeline::check_fits(&o.mesh, &self.settings) {
                 warns.push(format!("{}: {msg}", o.name));

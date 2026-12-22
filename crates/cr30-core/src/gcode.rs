@@ -711,6 +711,21 @@ fn template(src: &str, s: &Settings) -> String {
         .replace("{nozzle_temp}", &format!("{:.0}", s.material.nozzle_temp))
         .replace("{first_layer_nozzle_temp}", &format!("{:.0}", s.material.first_layer_nozzle_temp))
         .replace("{purge_end_x}", &format!("{:.1}", (s.printer.bed_width - 5.0).max(10.0)))
+        // Belt moves that follow the belt's direction and scale, so a
+        // reversed belt still moves the print away from the nozzle.
+        .replace("{purge_advance}", &short(3.0 * belt_sign(s)))
+        .replace("{roll_out}", &short(20.0 * belt_sign(s)))
+}
+
+/// Up to 3 decimals without trailing zeros ("3", "-20", "3.15").
+fn short(v: f64) -> String {
+    let t = format!("{v:.3}");
+    t.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
+/// Machine Z per mm of real belt travel, sign included.
+fn belt_sign(s: &Settings) -> f64 {
+    s.printer.belt_direction.signum() * s.printer.belt_scale
 }
 
 /// `slices` is the union of every object per layer (used to keep travel

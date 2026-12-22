@@ -189,7 +189,7 @@ G92 E0
 G1 X5 Y0.3 F6000
 G1 X{purge_end_x} Y0.3 E12 F1200
 G1 Y2 F3000          ; lift off the purge line
-G1 Z3 F300           ; advance belt past the purge line (belt max 5 mm/s)
+G1 Z{purge_advance} F300 ; advance belt past the purge line (belt max 5 mm/s)
 G92 Z0
 ";
 
@@ -207,7 +207,7 @@ G92 E0
 G1 X5 Y0.3 F6000
 G1 X{purge_end_x} Y0.3 E12 F1200
 G1 Y2 F3000
-G1 Z3 F300
+G1 Z{purge_advance} F300
 G92 Z0
 ";
 
@@ -219,7 +219,7 @@ M107
 G90
 G1 Y{park_y} F3000   ; lift the gantry away from the part
 G91
-G1 Z20 F300          ; roll the finished part forward
+G1 Z{roll_out} F300  ; roll the finished part forward
 G90
 M84
 ";
@@ -227,6 +227,51 @@ M84
 /// Start and end G-code that earlier versions stored in saved settings:
 /// replaced with the current defaults when settings are loaded.
 const OLD_DEFAULTS: &[&str] = &[
+    r#"; --- CR-30 start (Klipper) ---
+M140 S{bed_temp}
+M104 S{first_layer_nozzle_temp}
+G28                  ; homes X and the gantry; the belt (Z) is set to 0 by
+                     ; [homing_override] set_position_z: 0 in printer.cfg (see README)
+G92 Z0
+M190 S{bed_temp}
+M109 S{first_layer_nozzle_temp}
+G90
+M83
+G92 E0
+; purge line on the belt, across X, close to the belt surface
+G1 X5 Y0.3 F6000
+G1 X{purge_end_x} Y0.3 E12 F1200
+G1 Y2 F3000          ; lift off the purge line
+G1 Z3 F300           ; advance belt past the purge line (belt max 5 mm/s)
+G92 Z0
+"#,
+    r#"; --- CR-30 start (Marlin) ---
+M140 S{bed_temp}
+M104 S{first_layer_nozzle_temp}
+G28 X Y              ; home X and the gantry only: the belt has no end
+G92 Z0
+M190 S{bed_temp}
+M109 S{first_layer_nozzle_temp}
+G90
+M83
+G92 E0
+G1 X5 Y0.3 F6000
+G1 X{purge_end_x} Y0.3 E12 F1200
+G1 Y2 F3000
+G1 Z3 F300
+G92 Z0
+"#,
+    r#"; --- end ---
+M104 S0
+M140 S0
+M107
+G90
+G1 Y{park_y} F3000   ; lift the gantry away from the part
+G91
+G1 Z20 F300          ; roll the finished part forward
+G90
+M84
+"#,
     r#"; --- CR-30 start (Klipper) ---
 M140 S{bed_temp}
 M104 S{first_layer_nozzle_temp}
@@ -438,8 +483,9 @@ impl MaterialSettings {
         MaterialSettings {
             name: "Generic ASA".into(),
             filament_type: "ASA".into(),
-            nozzle_temp: 255.0,
-            first_layer_nozzle_temp: 255.0,
+            // The stock CR-30 hotend tops out at 250 °C (Klipper max_temp).
+            nozzle_temp: 250.0,
+            first_layer_nozzle_temp: 250.0,
             density: 1.07,
             cost_per_kg: 25.0,
             fan_max: 25.0,
@@ -856,6 +902,16 @@ impl Default for Settings {
     }
 }
 
+/// A number for messages: up to 3 decimals, no trailing zeros.
+fn num(v: f64) -> String {
+    if !v.is_finite() {
+        return format!("{v}");
+    }
+    let s = format!("{v:.3}");
+    let s = s.trim_end_matches('0').trim_end_matches('.');
+    if s == "-0" { "0".into() } else { s.into() }
+}
+
 impl Settings {
     pub fn to_toml(&self) -> String {
         toml::to_string_pretty(self).unwrap_or_default()
@@ -864,6 +920,141 @@ impl Settings {
         let mut st: Settings = toml::from_str(s)?;
         st.migrate();
         Ok(st)
+    }
+
+    /// Settings that can't work, as messages ("Layer height (layer_height)
+    /// is 0; it must be 0.04 to 0.4 mm"). Slicing refuses while any are
+    /// left: a zero layer height or line width would mean endless layers or
+    /// lines, a NaN breaks the geometry, a zero speed makes broken G-code.
+    /// The ranges are wide; only impossible or machine-breaking values fail.
+    pub fn problems(&self) -> Vec<String> {
+        let (pr, m, p) = (&self.printer, &self.material, &self.process);
+        let nz = pr.nozzle_diameter;
+        let hot = if pr.firmware == Firmware::Marlin { 260.0 } else { 250.0 };
+        let mut out = Vec::new();
+        if !(pr.belt_direction.abs() > 0.0) {
+            out.push("Belt direction (belt_direction) must be 1 or -1".into());
+        }
+        let mut at = |name: &str, key: &str, v: f64, lo: f64, hi: f64, unit: &str| {
+            if !(v >= lo && v <= hi) {
+                out.push(format!("{name} ({key}) is {}; it must be {} to {}{unit}", num(v), num(lo), num(hi)));
+            }
+        };
+        // Printer. The machine limits match the self-check's.
+        at("Belt width", "bed_width", pr.bed_width, 10.0, crate::check::MACHINE_X_MAX, " mm");
+        at("Gantry travel", "gantry_travel", pr.gantry_travel, 10.0, crate::check::MACHINE_Y_MAX, " mm");
+        at("Gantry angle", "gantry_angle", pr.gantry_angle, 10.0, 80.0, "°");
+        at("Belt scale", "belt_scale", pr.belt_scale, 0.5, 2.0, "");
+        at("Nozzle diameter", "nozzle_diameter", nz, 0.1, 1.5, " mm");
+        at("Filament diameter", "filament_diameter", pr.filament_diameter, 1.0, 3.5, " mm");
+        at("Max acceleration", "max_accel", pr.max_accel, 10.0, 50_000.0, " mm/s²");
+        at("Max speed", "max_speed", pr.max_speed, 5.0, 1000.0, " mm/s");
+        at("Travel speed", "travel_speed", pr.travel_speed, 5.0, 1000.0, " mm/s");
+        at("Travel acceleration", "travel_accel", pr.travel_accel, 10.0, 50_000.0, " mm/s²");
+        at("Square corner velocity", "square_corner_velocity", pr.square_corner_velocity, 0.0, 100.0, " mm/s");
+        at("Retraction length", "retract_length", pr.retract_length, 0.0, 20.0, " mm");
+        at("Retraction speed", "retract_speed", pr.retract_speed, 1.0, 200.0, " mm/s");
+        at("Extra prime", "deretract_extra", pr.deretract_extra, -2.0, 5.0, " mm");
+        at("Retract above travel", "retract_min_travel", pr.retract_min_travel, 0.0, 100.0, " mm");
+        at("Wipe distance", "wipe_distance", pr.wipe_distance, 0.0, 20.0, " mm");
+        at("Arc tolerance", "arc_tolerance", pr.arc_tolerance, 0.0, 1.0, " mm");
+        // Material.
+        at("Nozzle temperature", "nozzle_temp", m.nozzle_temp, 170.0, hot, " °C");
+        at("First layer temperature", "first_layer_nozzle_temp", m.first_layer_nozzle_temp, 170.0, hot, " °C");
+        at("Belt temperature", "bed_temp", m.bed_temp, 0.0, 110.0, " °C");
+        at("Max volumetric flow", "max_volumetric_flow", m.max_volumetric_flow, 0.5, 60.0, " mm³/s");
+        at("Flow ratio", "flow_ratio", m.flow_ratio, 0.5, 1.5, "");
+        at("Density", "density", m.density, 0.1, 20.0, " g/cm³");
+        at("Cost", "cost_per_kg", m.cost_per_kg, 0.0, 100_000.0, " per kg");
+        at("Pressure advance", "pressure_advance", m.pressure_advance, 0.0, 2.0, "");
+        at("Fan minimum", "fan_min", m.fan_min, 0.0, 100.0, " %");
+        at("Fan maximum", "fan_max", m.fan_max, 0.0, 100.0, " %");
+        at("Fan off for layers", "fan_off_first_layers", m.fan_off_first_layers as f64, 0.0, 1000.0, "");
+        at("Minimum layer time", "min_layer_time", m.min_layer_time, 0.0, 600.0, " s");
+        at("Minimum print speed", "min_print_speed", m.min_print_speed, 1.0, 500.0, " mm/s");
+        at("Bridge fan", "bridge_fan", m.bridge_fan, 0.0, 100.0, " %");
+        at("Overhang fan", "overhang_fan", m.overhang_fan, 0.0, 100.0, " %");
+        at("Support interface fan", "support_interface_fan", m.support_interface_fan, 0.0, 100.0, " %");
+        at("Full fan below layer time", "full_fan_layer_time", m.full_fan_layer_time, 0.0, 600.0, " s");
+        if let Some(v) = m.retract_length {
+            at("Material retraction length", "retract_length", v, 0.0, 20.0, " mm");
+        }
+        if let Some(v) = m.retract_speed {
+            at("Material retraction speed", "retract_speed", v, 1.0, 200.0, " mm/s");
+        }
+        // Process: sizes relative to the nozzle.
+        at("Layer height", "layer_height", p.layer_height, 0.04, nz, " mm");
+        at("Line width", "line_width", p.line_width, 0.5 * nz, 2.5 * nz, " mm");
+        at("Outer wall width", "outer_wall_width", p.outer_wall_width, 0.5 * nz, 2.5 * nz, " mm");
+        at("First layer width", "first_layer_width", p.first_layer_width, 0.5 * nz, 2.5 * nz, " mm");
+        at("Thinnest line", "min_line_width", p.min_line_width, 0.05, p.line_width.max(0.05), " mm");
+        at("Widest line (× line width)", "max_line_width_factor", p.max_line_width_factor, 1.0, 4.0, "");
+        at("Adaptive thinnest layer", "adaptive_min_height", p.adaptive_min_height, 0.02, nz, " mm");
+        at("Adaptive thickest layer", "adaptive_max_height", p.adaptive_max_height, p.adaptive_min_height.max(0.02), nz, " mm");
+        at("Adaptive cusp", "adaptive_max_cusp", p.adaptive_max_cusp, 0.01, 1.0, " mm");
+        at("Painted fine layer height", "painted_layer_height", p.painted_layer_height, 0.02, nz, " mm");
+        at("Walls", "wall_count", p.wall_count as f64, 0.0, 50.0, "");
+        at("Top layers", "top_layers", p.top_layers as f64, 0.0, 100.0, "");
+        at("Bottom layers", "bottom_layers", p.bottom_layers as f64, 0.0, 100.0, "");
+        at("Belt floor thickness", "belt_floor_thickness", p.belt_floor_thickness, 0.0, 20.0, " mm");
+        at("Infill density", "infill_density", p.infill_density, 0.0, 1.0, "");
+        at("Infill/wall overlap", "infill_wall_overlap", p.infill_wall_overlap, 0.0, 1.0, "");
+        at("Bridge flow", "bridge_flow", p.bridge_flow, 0.2, 3.0, "");
+        at("Initial layers", "initial_layers", p.initial_layers as f64, 0.0, 1000.0, "");
+        at("Belt contact band", "belt_contact_band", p.belt_contact_band, 0.0, 10.0, " mm");
+        at("Belt contact flow", "belt_contact_flow", p.belt_contact_flow, 0.5, 2.0, "");
+        for (name, key, v) in [
+            ("Bridge speed", "bridge_speed", p.bridge_speed),
+            ("Outer wall speed", "outer_wall_speed", p.outer_wall_speed),
+            ("Inner wall speed", "inner_wall_speed", p.inner_wall_speed),
+            ("Infill speed", "infill_speed", p.infill_speed),
+            ("Solid infill speed", "solid_infill_speed", p.solid_infill_speed),
+            ("Top surface speed", "top_speed", p.top_speed),
+            ("Support speed", "support_speed", p.support_speed),
+            ("Gap fill speed", "gap_fill_speed", p.gap_fill_speed),
+            ("First layer speed", "initial_layer_speed", p.initial_layer_speed),
+            ("Belt contact speed", "belt_contact_speed", p.belt_contact_speed),
+            ("Overhang speed", "overhang_speed", p.overhang_speed),
+            ("Small perimeter speed", "small_perimeter_speed", p.small_perimeter_speed),
+            ("Ironing speed", "ironing_speed", p.ironing_speed),
+        ] {
+            at(name, key, v, 1.0, 1000.0, " mm/s");
+        }
+        for (name, key, v) in [
+            ("Outer wall acceleration", "outer_wall_accel", p.outer_wall_accel),
+            ("Inner wall acceleration", "inner_wall_accel", p.inner_wall_accel),
+            ("Infill acceleration", "infill_accel", p.infill_accel),
+            ("Top surface acceleration", "top_accel", p.top_accel),
+            ("First layer acceleration", "initial_layer_accel", p.initial_layer_accel),
+        ] {
+            at(name, key, v, 10.0, 50_000.0, " mm/s²");
+        }
+        at("Small perimeter below", "small_perimeter_threshold", p.small_perimeter_threshold, 0.0, 1000.0, " mm");
+        at("Support angle", "support_angle", p.support_angle, 5.0, 89.0, "°");
+        at("Support density", "support_density", p.support_density, 0.01, 1.0, "");
+        at("Support gap", "support_xy_gap", p.support_xy_gap, 0.0, 10.0, " mm");
+        at("Support interface layers", "support_interface_layers", p.support_interface_layers as f64, 0.0, 20.0, "");
+        at("Smallest support", "support_min_area", p.support_min_area, 0.0, 10_000.0, " mm²");
+        at("Skip support under gaps", "support_skip_gap", p.support_skip_gap, 0.0, 100.0, " mm");
+        at("Tree tip diameter", "tree_tip_diameter", p.tree_tip_diameter, 0.2, 20.0, " mm");
+        at("Tree trunk diameter", "tree_max_diameter", p.tree_max_diameter, p.tree_tip_diameter.max(0.2), 100.0, " mm");
+        at("Tree branch angle", "tree_branch_angle", p.tree_branch_angle, 0.0, 80.0, "°");
+        at("Tree tip spacing", "tree_tip_spacing", p.tree_tip_spacing, 0.5, 100.0, " mm");
+        at("Copies", "copies", p.copies as f64, 0.0, 1000.0, "");
+        at("Gap between copies", "copy_gap", p.copy_gap, 0.0, 1000.0, " mm");
+        at("Ironing flow", "ironing_flow", p.ironing_flow, 0.0, 1.0, "");
+        at("Wavy infill amplitude", "wavy_infill_amplitude", p.wavy_infill_amplitude, 0.0, 10.0, " mm");
+        at("Wavy infill wavelength", "wavy_infill_wavelength", p.wavy_infill_wavelength, 0.5, 1000.0, " mm");
+        at("Scarf length", "scarf_length", p.scarf_length, 0.0, 100.0, " mm");
+        at("Scarf start flow", "scarf_start_height", p.scarf_start_height, 0.0, 1.0, "");
+        at("Scarf steps", "scarf_steps", p.scarf_steps as f64, 1.0, 100.0, "");
+        at("Fuzzy skin thickness", "fuzzy_thickness", p.fuzzy_thickness, 0.0, 5.0, " mm");
+        at("Fuzzy skin point distance", "fuzzy_point_distance", p.fuzzy_point_distance, 0.1, 50.0, " mm");
+        at("Brim width", "brim_width", p.brim_width, 0.0, 100.0, " mm");
+        at("Mouse ear diameter", "ear_diameter", p.ear_diameter, 1.0, 100.0, " mm");
+        at("Brim gap", "brim_gap", p.brim_gap, 0.0, 5.0, " mm");
+        at("Lightning angle", "lightning_angle", p.lightning_angle, 5.0, 85.0, "°");
+        out
     }
 
     /// Bring settings saved by older versions up to date.
@@ -905,6 +1096,19 @@ impl Settings {
 
 #[cfg(test)]
 mod tests {
+    /// Start and end G-code saved before the belt-direction placeholders
+    /// are brought up to date when loaded.
+    #[test]
+    fn stored_belt_moves_are_upgraded() {
+        let mut s = Settings::default();
+        s.printer.start_gcode = OLD_DEFAULTS[0].into();
+        s.printer.end_gcode = OLD_DEFAULTS[2].into();
+        assert!(s.printer.start_gcode.contains("G1 Z3 F300"));
+        s.migrate();
+        assert_eq!(s.printer.start_gcode, DEFAULT_START_KLIPPER);
+        assert_eq!(s.printer.end_gcode, DEFAULT_END);
+    }
+
     use super::*;
     #[test]
     fn toml_roundtrip() {

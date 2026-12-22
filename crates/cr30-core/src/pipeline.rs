@@ -298,6 +298,18 @@ fn fold_copies(warnings: Vec<String>) -> Vec<String> {
     out.into_iter().map(|(w, n)| if n > 1 { format!("{w} (all {n} copies)") } else { w }).collect()
 }
 
+/// One message for a list of bad settings: all of them if a few, else the
+/// first few and a count.
+pub fn settings_error(bad: &[String]) -> String {
+    let shown = bad.len().min(4);
+    let mut e = format!("Fix {} before slicing: ", if bad.len() == 1 { "this setting" } else { "these settings" });
+    e += &bad[..shown].join("; ");
+    if bad.len() > shown {
+        e += &format!("; and {} more", bad.len() - shown);
+    }
+    e
+}
+
 /// Slice a single mesh (with the profile's copies along the belt).
 pub fn slice(mesh: &Mesh, s: &Settings, progress: Progress) -> Result<SliceResult, String> {
     slice_plate(&Plate::single(mesh.clone()), s, progress)
@@ -310,6 +322,17 @@ pub fn slice_plate(plate: &Plate, s: &Settings, progress: Progress) -> Result<Sl
             eprintln!("[{:>7.1} ms] {label}", t0.elapsed().as_secs_f64() * 1000.0);
         }
     };
+    let bad = s.problems();
+    if !bad.is_empty() {
+        return Err(settings_error(&bad));
+    }
+    for o in &plate.objects {
+        let bad = s.with_overrides(&o.overrides).problems();
+        if !bad.is_empty() {
+            let name = if o.name.is_empty() { "an object" } else { o.name.as_str() };
+            return Err(format!("In the settings for {name}: {}", settings_error(&bad)));
+        }
+    }
     // Check the run's length before making the copies (thousands of copies
     // of a big model would fill memory first).
     if let Some(b) = plate.bounds() {
@@ -658,6 +681,65 @@ mod tests {
     /// A stray point 668 m down the belt (a real mangled STL) once made the
     /// slicer plan millions of layers and abort on a 28 GB allocation. Too
     /// long a part, or too many copies, is now refused up front.
+    /// Settings that can't work are refused with the setting named, before
+    /// any slicing (zero layer height once crashed; NaN widths panicked in
+    /// the geometry library; zero speeds wrote F0 moves).
+    #[test]
+    fn impossible_settings_are_refused() {
+        use super::*;
+        let mut m = Mesh::cube([10.0, 10.0, 5.0]);
+        m.place_on_belt(200.0);
+        let mut s = Settings::default();
+        s.process.layer_height = 0.0;
+        s.process.line_width = f64::NAN;
+        let e = slice(&m, &s, &|_, _| {}).err().expect("must refuse");
+        assert!(e.contains("Layer height (layer_height) is 0; it must be 0.04 to 0.4 mm"), "{e}");
+        assert!(e.contains("Line width (line_width) is NaN"), "{e}");
+        // A bad per-object override is caught too, with the object named.
+        let mut plate = Plate::single(m.clone());
+        plate.objects[0].name = "bracket".into();
+        plate.objects[0].overrides.infill_density = Some(7.0);
+        let e = slice_plate(&plate, &Settings::default(), &|_, _| {}).err().expect("must refuse");
+        assert!(e.starts_with("In the settings for bracket") && e.contains("infill_density"), "{e}");
+        // Every built-in preset and shipped profile passes.
+        for p in crate::settings::ProcessSettings::presets() {
+            for mat in crate::settings::MaterialSettings::presets() {
+                let s = Settings { process: p.clone(), material: mat, ..Settings::default() };
+                assert!(s.problems().is_empty(), "{}: {:?}", s.process.name, s.problems());
+            }
+        }
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../profiles");
+        for f in std::fs::read_dir(dir).unwrap() {
+            let f = f.unwrap().path();
+            let s = Settings::from_toml(&std::fs::read_to_string(&f).unwrap()).unwrap();
+            assert!(s.problems().is_empty(), "{}: {:?}", f.display(), s.problems());
+        }
+    }
+
+    /// A belt wired to run the other way (belt_direction = -1): every belt
+    /// move, the start and end G-code's included, must still carry the
+    /// print away from the nozzle. The stock start G-code once rolled the
+    /// belt 3 mm back into the purge line and 20 mm back at the end.
+    #[test]
+    fn a_reversed_belt_passes_the_self_check() {
+        use super::*;
+        let mut m = Mesh::cube([10.0, 10.0, 5.0]);
+        m.place_on_belt(200.0);
+        for fw in [crate::settings::Firmware::Klipper, crate::settings::Firmware::Marlin] {
+            let mut s = Settings::default();
+            s.printer.firmware = fw;
+            s.printer.start_gcode = match fw {
+                crate::settings::Firmware::Klipper => crate::settings::DEFAULT_START_KLIPPER.into(),
+                crate::settings::Firmware::Marlin => crate::settings::DEFAULT_START_MARLIN.into(),
+            };
+            s.printer.belt_direction = -1.0;
+            let r = slice(&m, &s, &|_, _| {}).ok().expect("slices");
+            let rep = crate::check::check_gcode(&r.gcode, &s);
+            assert!(rep.errors() == 0, "{fw:?}: {}", rep.headline());
+            assert!(r.gcode.contains("G1 Z-3 F300") && r.gcode.contains("G1 Z-20 F300"), "{fw:?}");
+        }
+    }
+
     #[test]
     fn absurd_lengths_are_refused() {
         use super::*;
@@ -670,8 +752,8 @@ mod tests {
         let e = slice(&m, &s, &|_, _| {}).err().expect("must refuse");
         assert!(e.contains("668.4 m long") && e.contains("units"), "{e}");
         let mut many = s.clone();
-        many.process.copies = 5000;
-        let mut c = Mesh::cube([20.0, 20.0, 10.0]);
+        many.process.copies = 800;
+        let mut c = Mesh::cube([20.0, 40.0, 10.0]);
         c.place_on_belt(s.printer.bed_width);
         let e = slice(&c, &many, &|_, _| {}).err().expect("must refuse");
         assert!(e.contains("fewer copies"), "{e}");

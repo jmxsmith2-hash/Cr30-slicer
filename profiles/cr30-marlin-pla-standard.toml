@@ -36,7 +36,7 @@ G92 E0
 G1 X5 Y0.3 F6000
 G1 X{purge_end_x} Y0.3 E12 F1200
 G1 Y2 F3000
-G1 Z3 F300
+G1 Z{purge_advance} F300
 G92 Z0
 """
 end_gcode = """
@@ -47,7 +47,7 @@ M107
 G90
 G1 Y{park_y} F3000   ; lift the gantry away from the part
 G91
-G1 Z20 F300          ; roll the finished part forward
+G1 Z{roll_out} F300  ; roll the finished part forward
 G90
 M84
 """
