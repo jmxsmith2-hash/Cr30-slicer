@@ -48,6 +48,10 @@ works in belt space from the start:
 - **Multiple objects, each with its own settings.** Put several models on the belt,
   arrange them automatically, and override walls, top/bottom layers, infill, supports,
   seam and ironing per object.
+- **Belt-aware auto orient.** On a 45° belt a flat ceiling prints without support but a
+  face pointing down *and* back at the nozzle doesn't. Auto orient tries every axis and
+  the largest flat faces down, in eight turns each, and picks the stance with the least
+  (and lowest) support and a good footing on the belt. In the app, or `--orient`.
 - **Opens STL (binary or text), OBJ and 3MF models,** and repairs common faults (holes,
   flipped faces, stray bits) on the way in.
 - **3MF projects.** Save the plate (every object, its placement, its settings and its
@@ -245,6 +249,8 @@ turns the motors off. Belt moves run at 5 mm/s, the stock limit.
    there; **Arrange** packs them across and along the belt.
 2. Click an object to select it. Move, rotate (long parts should lie along the belt; use
    **Along belt**), scale, **Lay flat** or duplicate it from its card in the left panel.
+   **Auto orient** picks the stance that needs the least support on the belt, with a
+   good footing, and turns parts that are too tall or wide so they fit.
    Red-tinted faces point down, so check those with supports on.
 3. Optional: **Settings for this object** gives it its own walls, infill, flow, fuzzy
    skin and so on. The **Paint** tool marks where supports must or must not go, where the
@@ -280,6 +286,7 @@ cr30-slice bracket.stl hinge.stl --tree --material petg --save-project plate.3mf
 cr30-slice figurine.stl --preset detail --adaptive --arcs
 cr30-slice part.stl --scarf --brim ears --infill-pattern adaptive-cubic
 cr30-slice bracket.stl --wavy                     # wavy infill
+cr30-slice bracket.stl --orient --supports        # turn it to need the least support
 cr30-slice --wavy-test                            # plain vs wavy test bars, to snap
 cr30-slice --calibrate flow                       # also: pa, temp, retraction, belt
 cr30-slice --inspect print.gcode                  # stats of any G-code file

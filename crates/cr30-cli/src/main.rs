@@ -32,6 +32,8 @@ OPTIONS:
   --copies <n>             Print n copies one after another down the belt
   --rotate <axis>:<deg>    Rotate the model, e.g. x:90 (repeatable)
   --scale <factor>         Uniform scale
+  --orient                 Turn each model the way that needs the least
+                           support on the belt (after --rotate)
   --infill-pattern <name>  rectilinear | grid | gyroid | honeycomb | cubic |
                            adaptive-cubic | lightning
   --brim <type>            outer | ears (mouse ears at the corners) | none
@@ -96,6 +98,7 @@ fn run() -> Result<(), String> {
     let mut output: Option<PathBuf> = None;
     let mut rotations: Vec<(usize, f64)> = Vec::new();
     let mut scale: f64 = 1.0;
+    let mut orient = false;
     let mut calibrate: Option<cr30_core::calibration::CalibrationKind> = None;
     let mut wavy_test = false;
     let mut repair = true;
@@ -152,6 +155,7 @@ fn run() -> Result<(), String> {
             "--copies" => settings.process.copies = parse(&next(&mut i)?)?,
             "--skip-gap" => settings.process.support_skip_gap = parse(&next(&mut i)?)?,
             "--scale" => scale = parse(&next(&mut i)?)?,
+            "--orient" => orient = true,
             "--rotate" => {
                 let v = next(&mut i)?;
                 let (ax, deg) = v.split_once(':').ok_or("use --rotate x:90")?;
@@ -298,13 +302,28 @@ fn run() -> Result<(), String> {
         }
     }
     tm("repaired");
-    let transformed = (scale - 1.0).abs() > 1e-9 || !rotations.is_empty();
+    let mut transformed = (scale - 1.0).abs() > 1e-9 || !rotations.is_empty();
     for o in &mut plate.objects {
         if (scale - 1.0).abs() > 1e-9 {
             o.mesh.scale([scale; 3]);
         }
         for (axis, deg) in &rotations {
             o.mesh.rotate(*axis, *deg);
+        }
+        if orient {
+            use cr30_core::orient::Advice;
+            match cr30_core::orient::best_orientation(&o.mesh, &settings) {
+                Advice::Turn(r) => {
+                    o.mesh.transform(&r.rotation);
+                    transformed = true;
+                    eprintln!(
+                        "{}: turned for the belt: support faces {:.0} -> {:.0} mm², on the belt {:.0} -> {:.0} mm²",
+                        o.name, r.before.support_area, r.after.support_area, r.before.contact_area, r.after.contact_area
+                    );
+                }
+                Advice::Keep => eprintln!("{}: already stands well on the belt", o.name),
+                Advice::FitsNoWay => eprintln!("{}: too big to fit any way round; scale it down", o.name),
+            }
         }
     }
     if !placed || transformed {

@@ -77,3 +77,29 @@ fn unknown_preset_is_an_error() {
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("unknown preset"));
 }
+
+/// `--orient` turns a part that is too tall for the gantry so it fits, and
+/// leaves one that already stands well alone.
+#[test]
+fn orient_lays_down_a_too_tall_part() {
+    let d = dir();
+    let stl = d.join("part.stl");
+    write_part(&stl);
+    let out = d.join("tall.gcode");
+    // Scaled 9x it is 180 x 90 x 180 mm: too tall for the gantry as it stands.
+    let tall = Command::new(env!("CARGO_BIN_EXE_cr30-slice"))
+        .args([stl.to_str().unwrap(), "--scale", "9", "-o", out.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!tall.status.success(), "a 180 mm tall part must be refused");
+    let log = slice(&[stl.to_str().unwrap(), "--scale", "9", "--orient", "-o", out.to_str().unwrap()]);
+    assert!(log.contains("turned for the belt"), "{log}");
+    assert!(count(&out, "G1") > 100);
+    // Too big every way round: said so (and then refused).
+    let big = Command::new(env!("CARGO_BIN_EXE_cr30-slice"))
+        .args([stl.to_str().unwrap(), "--scale", "11", "--orient", "-o", out.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let log = String::from_utf8_lossy(&big.stderr);
+    assert!(!big.status.success() && log.contains("too big to fit any way round"), "{log}");
+}

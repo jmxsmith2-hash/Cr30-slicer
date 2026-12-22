@@ -673,6 +673,32 @@ impl App {
         }
     }
 
+    /// Turn the object the way that needs the least support on the belt,
+    /// with a good footing, fitting under the gantry.
+    pub(crate) fn auto_orient(&mut self, k: usize) {
+        use cr30_core::orient::Advice;
+        match cr30_core::orient::best_orientation(&self.objects[k].mesh, &self.settings) {
+            Advice::Turn(r) => {
+                self.checkpoint();
+                let o = &mut self.objects[k];
+                o.ops.push(Op::Matrix(r.rotation));
+                o.rebuild();
+                self.after_plate_change();
+                let (b, a) = (r.before, r.after);
+                let what = if a.support_area + 1.0 < b.support_area {
+                    format!("{:.0} → {:.0} mm² of faces needing support", b.support_area, a.support_area)
+                } else if a.contact_area > b.contact_area + 1.0 {
+                    format!("{:.0} → {:.0} mm² on the belt", b.contact_area, a.contact_area)
+                } else {
+                    "it now fits on the printer".to_string()
+                };
+                self.toast(format!("Turned for the belt: {what}"), Tone::Good);
+            }
+            Advice::Keep => self.toast("Already stands about as well as it can", Tone::Info),
+            Advice::FitsNoWay => self.toast("Too big to fit on the printer any way round: scale it down", Tone::Warn),
+        }
+    }
+
     /// Turn the object so its longest side runs along the belt.
     pub(crate) fn along_belt(&mut self, k: usize) {
         let s = self.objects[k].mesh.bounds().size();

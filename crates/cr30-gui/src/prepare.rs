@@ -236,7 +236,7 @@ impl App {
                 select = Some(k);
             }
             resp.context_menu(|ui| {
-                for a in ["Duplicate", "Lay flat", "Along belt", "Remove"] {
+                for a in ["Duplicate", "Auto orient", "Lay flat", "Along belt", "Remove"] {
                     if ui.button(a).clicked() {
                         action = Some((k, a));
                         ui.close();
@@ -253,6 +253,7 @@ impl App {
             self.mesh_dirty = true;
             match a {
                 "Duplicate" => self.duplicate_selected(),
+                "Auto orient" => self.auto_orient(k),
                 "Lay flat" => self.lay_flat(k),
                 "Along belt" => self.along_belt(k),
                 _ => self.remove_selected(),
@@ -317,8 +318,17 @@ impl App {
         }
         ui.add_space(6.0);
         let mut act = None;
+        if ui
+            .add(egui::Button::new("Auto orient").min_size(egui::vec2(ui.available_width(), 30.0)))
+            .on_hover_text("Turn it the way that needs the least support on the belt, with a good footing")
+            .clicked()
+        {
+            act = Some("Auto orient");
+        }
+        ui.add_space(6.0);
+        // (Measured out here: inside the grid the width is that of a cell.)
+        let w = (ui.available_width() - 6.0) / 2.0;
         egui::Grid::new("actions").num_columns(2).spacing(egui::vec2(6.0, 6.0)).show(ui, |ui| {
-            let w = (ui.available_width() - 6.0) / 2.0;
             for (i, (a, tip)) in [
                 ("Lay flat", "Put the biggest flat face on the belt"),
                 ("Along belt", "Turn the longest side to run along the belt"),
@@ -337,6 +347,7 @@ impl App {
             }
         });
         match act {
+            Some("Auto orient") => self.auto_orient(k),
             Some("Lay flat") => self.lay_flat(k),
             Some("Along belt") => self.along_belt(k),
             Some("Duplicate") => self.duplicate_selected(),

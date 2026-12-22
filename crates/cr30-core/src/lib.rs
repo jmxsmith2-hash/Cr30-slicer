@@ -13,6 +13,7 @@ pub mod level;
 pub mod lightning;
 pub mod medial;
 pub mod mesh;
+pub mod orient;
 pub mod paths;
 pub mod pipeline;
 pub mod project;

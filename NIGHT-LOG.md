@@ -430,3 +430,42 @@ lines. Normals, textures, materials and groups are ignored. Units are millimetre
 A face that points past the vertices gives an error naming the line; a file with only
 points or lines says so. A 30 mm sphere written as an OBJ of quads slices and passes
 the self-check. New test: `obj_files_load`. Full suite passes.
+
+## 17:40 UTC: belt-aware auto orient
+
+New **Auto orient** (button in the object panel and its right-click menu; `--orient`
+on the command line). On a 45° belt, a face needs support when it points back against
+the build direction (forward along the belt and up) more steeply than the support
+angle. A flat ceiling is only 45° off and prints without support, but a face pointing
+down *and* back at the nozzle doesn't. The new `orient` module tries each axis and the
+12 largest flat faces turned down, each in eight 45° turns about the vertical. It skips
+stances that don't fit across the belt or under the gantry, then picks the one with
+the least support, weighted by how high it sits (taller columns cost more), plus a
+penalty for less than 150 mm² of footing on the belt. The part stays as it is unless
+turning it is clearly better.
+
+Checked against the real slicer (support on, filament and print time):
+
+| model | as it was | after auto orient |
+|---|---|---|
+| ramp, slope facing down-back | 1.89 m, 21m 45s | 1.05 m, 12m 4s (no support) |
+| overhang test part | 2.51 m, 31m 55s | 1.15 m, 16m 47s |
+| T-shape | 2.89 m, 32m 58s | 1.10 m, 16m 46s |
+| tall part | 3.83 m, 57m 23s | 3.48 m, 26m 56s |
+| torus stood on edge | 17.29 m, 2h 57m | 13.17 m, 2h 12m (laid flat) |
+| sample bar stood up (250 mm, too tall) | refused | 4.51 m, 1h 25m |
+| torus / sphere / thin wall / long bar as they were | | left alone |
+
+**Mistake caught on the way:** the first version scored face area only, and turned the
+flat torus on edge (less face area, but its overhangs then sit high, so real support
+grew 13.2 → 15.8 m). Weighting by height fixed it. Another test caught "already stands
+well" for a part too big every way round; that now says so.
+
+**Known limit:** the face rule doesn't see the thin line of support a ceiling needs
+along its leading edge. One stance it keeps (the overhang part rotated x:−90) prints in
+21 min where its best takes 17.
+
+Also: the object panel's Lay flat / Along belt / Duplicate / Reset buttons now fill the
+panel width (they were text-width).
+
+**Checks:** 7 new orient tests and a CLI test; full suite passes; 35/35 self-check runs.
