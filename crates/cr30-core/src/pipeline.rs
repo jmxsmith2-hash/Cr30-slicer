@@ -542,7 +542,9 @@ pub fn slice_plate(plate: &Plate, s: &Settings, progress: Progress) -> Result<Sl
                 .collect();
         }
         let sup = support::generate(&all, &ov_all, s, &t);
-        if support::volume_on_model(&all, &sup, &t, w) > ON_MODEL_WARN_MM3 {
+        // Per object: ten copies of a part whose supports barely touch it
+        // are no more of a problem than one.
+        if support::volume_on_model(&all, &sup, &t, w) > ON_MODEL_WARN_MM3 * objects.len() as f64 {
             warnings.push(
                 "Some supports stand on the model itself (inside a cavity or on a lower surface). They leave marks \
                  there and can be hard to get out of a narrow opening: paint a support blocker there if you don't \

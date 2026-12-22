@@ -570,6 +570,14 @@ fn warns_about_supports_on_the_model() {
             assert!(!on_model(name, style), "{style:?}: {name} warns, but its supports stand on the belt");
         }
     }
+    // The limit is per object: a batch of a part whose supports barely touch
+    // it (here a cone's tip, 2.7 mm³ with trees) once warned past 2 copies.
+    let mut cone = shapes().into_iter().find(|s| s.0 == "cone on its tip").unwrap().1;
+    cone.place_on_belt(200.0);
+    let mut s = settings(Some(SupportStyle::Tree));
+    s.process.copies = 4;
+    let r = pipeline::slice(&cone, &s, &|_, _| {}).unwrap();
+    assert!(!r.warnings.iter().any(|w| w.contains("stand on the model")), "4 copies warn");
 }
 
 

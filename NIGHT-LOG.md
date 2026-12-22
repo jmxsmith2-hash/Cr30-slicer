@@ -617,3 +617,18 @@ the clock. They are now corrected to each change's commit time. From here on the
 from `date`.
 - 19:31: rebuilt `dist/cr30-slicer-windows.zip` (untracked) with everything through fc573a7:
   both exes, README and the 8 profiles with the new belt placeholders.
+
+## 19:45 UTC: batches no longer warn about supports on the model
+
+Batch production check (T-shape, 1 to 200 copies): slicing scales linearly (40 ms per
+copy with grid supports, ~370 ms per copy with trees and the app's settings) and every
+G-code passes the self-check. 200 copies: 8.6 s, 800 MB peak in the CLI.
+
+Found: any batch of 5 or more copies with tree supports warned "Some supports stand on
+the model itself", though one copy didn't. The check adds up support plastic touching the
+model over the whole plate against a fixed 5 mm³; one T-shape touches 1.35 mm³ (a 2 × 0.3 mm
+strip where a branch brushes the stem), so 4 copies crossed the line. The limit is now 5 mm³
+per object. I tried tightening the measure itself (shrinking or opening the contact zone),
+but a shrink also hides the real cavity cases in `warns_about_supports_on_the_model`, so I
+kept the measure. The test now also slices 4 tree-supported cones on their tips (2.7 mm³ each)
+and fails without the fix.
