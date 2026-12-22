@@ -657,3 +657,131 @@ fn small_holes_can_skip_support() {
         assert!((a.support_filament - b.support_filament).abs() < 1.0, "{name}: {:.0} -> {:.0} mm", a.support_filament, b.support_filament);
     }
 }
+
+/// How well the lines fill the part at 100% infill, where every bit of it
+/// should be plastic: (gap mm³, plastic outside the part mm³, part mm³,
+/// worst layer (index, gap mm², Y range)).
+pub fn coverage(mesh: &Mesh, s: &Settings) -> (f64, f64, f64, Option<(usize, f64, f64, f64)>) {
+    let mut m = mesh.clone();
+    m.place_on_belt(s.printer.bed_width);
+    let r = pipeline::slice(&m, s, &|_, _| {}).unwrap();
+    let t = BeltTransform::new(r.gantry_angle);
+    let plan: Vec<LayerPlan> =
+        r.layers.iter().map(|l| LayerPlan { lo: r.z_origin + l.z - l.step * 0.5, step: l.step, height: l.height }).collect();
+    let slices = slice_plan(&MachineMesh::new(&m, &t), &plan);
+    let per: Vec<(f64, f64, f64, f64, f64)> = r
+        .layers
+        .iter()
+        .zip(&slices)
+        .map(|(l, sl)| {
+            let part = &sl.shapes;
+            let mat = material(&l.paths, |r| !is_support(r));
+            // Slivers thinner than 0.1 mm (round line ends in sharp corners)
+            // don't count: plastic flows into them.
+            let gap = open_(&geom::difference(part, &mat), 0.05);
+            let out = open_(&geom::difference(&mat, &off(part, 0.05)), 0.05);
+            let b = geom::bbox(&gap);
+            (geom::shapes_area(&gap) * l.height, geom::shapes_area(&out) * l.height, geom::shapes_area(part) * l.height, geom::shapes_area(&gap), b.min[1].min(b.max[1]))
+        })
+        .collect();
+    let mut worst: Option<(usize, f64, f64, f64)> = None;
+    for (i, p) in per.iter().enumerate() {
+        if p.3 > worst.map_or(0.0, |w| w.1) {
+            let b = geom::bbox(&open_(&geom::difference(&slices[i].shapes, &material(&r.layers[i].paths, |r| !is_support(r))), 0.05));
+            worst = Some((i, p.3, b.min[1], b.max[1]));
+        }
+    }
+    let sum = |k: usize| per.iter().map(|p| [p.0, p.1, p.2][k]).sum::<f64>();
+    (sum(0), sum(1), sum(2), worst)
+}
+
+#[test]
+#[ignore]
+fn coverage_table() {
+    let mut list: Vec<(String, Mesh)> = shapes().into_iter().map(|(n, m)| (n.to_string(), m)).collect();
+    list.push(("hole 6 across".into(), holed_block(24.0, 6.0, 0)));
+    list.push(("cube 20".into(), Mesh::cube([20.0, 20.0, 20.0])));
+    for (name, m) in list {
+        for (label, s) in [("standard", { let mut s = Settings::default(); s.process.infill_density = 1.0; s }), ("detail", { let mut s = Settings::default(); s.process = cr30_core::settings::ProcessSettings::detail(); s.process.infill_density = 1.0; s })] {
+            let (gap, out, vol, worst) = coverage(&m, &s);
+            println!("{name:<22} {label:<8}: gaps {gap:>6.2} mm³ ({:.2}% of {vol:.0} mm³), outside {out:>5.2} mm³, worst {}", gap / vol * 100.0,
+                worst.map_or("-".into(), |w| format!("layer {} {:.2} mm² Y {:.1}..{:.1}", w.0, w.1, w.2, w.3)));
+        }
+    }
+}
+
+#[test]
+#[ignore]
+fn overlap_table() {
+    let get = |n: &str| shapes().into_iter().find(|s| s.0 == n).unwrap().1;
+    for (name, m) in [("cube 20", Mesh::cube([20.0, 20.0, 20.0])), ("sphere r15", get("sphere r15")), ("vase on its side", get("vase on its side"))] {
+        for ov in [0.15, 0.25, 0.35, 0.45] {
+            let mut s = Settings::default();
+            s.process.infill_density = 1.0;
+            s.process.infill_wall_overlap = ov;
+            let (gap, out, vol, _) = coverage(&m, &s);
+            println!("{name:<18} overlap {:>3.0}%: gaps {gap:>6.2} mm³ ({:.2}%), outside {out:.2} mm³", ov * 100.0, gap / vol * 100.0);
+        }
+    }
+}
+
+/// Unfilled part area next to solid infill (skins), mm³, at normal settings:
+/// the space between skin lines and the walls they meet. Sparse infill's
+/// own open space is left out.
+pub fn skin_gaps(mesh: &Mesh, s: &Settings) -> (f64, f64) {
+    let mut m = mesh.clone();
+    m.place_on_belt(s.printer.bed_width);
+    let r = pipeline::slice(&m, s, &|_, _| {}).unwrap();
+    let t = BeltTransform::new(r.gantry_angle);
+    let plan: Vec<LayerPlan> =
+        r.layers.iter().map(|l| LayerPlan { lo: r.z_origin + l.z - l.step * 0.5, step: l.step, height: l.height }).collect();
+    let slices = slice_plan(&MachineMesh::new(&m, &t), &plan);
+    let w = s.process.line_width;
+    let mut gap = 0.0;
+    let mut skin = 0.0;
+    for (l, sl) in r.layers.iter().zip(&slices) {
+        let solid = material(&l.paths, |r| matches!(r, Role::SolidInfill | Role::TopSolid));
+        if solid.is_empty() {
+            continue;
+        }
+        let zone = geom::intersection(&off(&solid, 0.5 * w), &sl.shapes);
+        let mat = material(&l.paths, |r| !is_support(r));
+        gap += geom::shapes_area(&open_(&geom::difference(&zone, &mat), 0.05)) * l.height;
+        skin += geom::shapes_area(&solid) * l.height;
+    }
+    (gap, skin)
+}
+
+#[test]
+#[ignore]
+fn skin_gap_table() {
+    let mut list: Vec<(String, Mesh)> = shapes().into_iter().map(|(n, m)| (n.to_string(), m)).collect();
+    list.push(("hole 6 across".into(), holed_block(24.0, 6.0, 0)));
+    list.push(("cube 20".into(), Mesh::cube([20.0, 20.0, 20.0])));
+    for (name, m) in list {
+        let (g, sk) = skin_gaps(&m, &Settings::default());
+        println!("{name:<22}: skin gaps {g:>6.2} mm³ in {sk:>7.0} mm³ of skin ({:.2}%)", g / sk.max(1e-9) * 100.0);
+    }
+}
+
+/// The skin strips a tilted layer cuts from a box's level faces are filled
+/// along their length, not with short zig-zags across, and closely.
+#[test]
+fn skin_strips_are_filled_along_their_length() {
+    let cube = Mesh::cube([20.0, 20.0, 20.0]);
+    let s = Settings::default();
+    let mut m = cube.clone();
+    m.place_on_belt(s.printer.bed_width);
+    let r = pipeline::slice(&m, &s, &|_, _| {}).unwrap();
+    let (mut len, mut segs) = (0.0, 0usize);
+    for l in &r.layers {
+        for p in l.paths.iter().filter(|p| p.role == Role::SolidInfill) {
+            len += p.length();
+            segs += p.points.len() - usize::from(!p.closed);
+        }
+    }
+    let mean = len / segs.max(1) as f64;
+    assert!(mean > 2.0, "solid infill segments average {mean:.2} mm: zig-zags across the strips?");
+    let (gap, _) = skin_gaps(&cube, &s);
+    assert!(gap < 50.0, "{gap:.1} mm³ unfilled next to the skins (was 66 with zig-zags)");
+}

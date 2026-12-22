@@ -346,6 +346,59 @@ fn rectilinear_gap_fill(all: &Shapes, w: f64, initial: bool) -> Vec<ExtrusionPat
 
 /// Bridges: solid areas with nothing under them. Lines run in the direction
 /// that lands the most of them on solid ground at both ends.
+/// Solid fill of a region of line centres. Islands at most about eight
+/// lines across, like the skin strips a tilted layer cuts from a level top
+/// or bottom face, get lines that follow them (variable-width loops) rather
+/// than short zig-zags across: far fewer turns, and no gaps where zig-zag
+/// ends meet the walls. Wider islands get straight lines at `angle`.
+fn solid_fill(region: &Shapes, role: Role, angle: f64, spacing: f64, w: f64, p: &ProcessSettings, initial: bool) -> Vec<ExtrusionPath> {
+    const MAX_LOOPS: usize = 4;
+    let mut out = Vec::new();
+    let mut wide: Shapes = Vec::new();
+    for sh in region {
+        // Typical width of the island's plastic (2·area/perimeter is the
+        // width of a long strip), one line wider than its line centres.
+        let one = vec![sh.clone()];
+        let perim: f64 = sh.iter().map(|c| geom::contour_length(c, true)).sum();
+        let width = if perim > 0.0 { 2.0 * geom::shapes_area(&one) / perim + spacing } else { f64::MAX };
+        if width > 2.0 * MAX_LOOPS as f64 * spacing {
+            wide.push(sh.clone());
+            continue;
+        }
+        // As many loops as fit across (two lines each), plus one for slack.
+        let count = ((width / (2.0 * spacing)).ceil() as usize + 1).clamp(1, MAX_LOOPS);
+        // The plastic of this island, reaching as far as straight lines would.
+        let material = geom::offset(&one, spacing * 0.5);
+        let wl = walls::variable_walls(
+            &material,
+            &walls::WallParams {
+                count,
+                w: spacing,
+                wo: spacing,
+                min_w: p.min_line_width.max(0.05),
+                max_w: w * p.max_line_width_factor.max(1.0),
+                thin_walls: true,
+                gap_fill: true,
+                initial,
+            },
+        );
+        for mut e in wl.loops.into_iter().rev().flatten().chain(wl.thin).chain(wl.centre) {
+            e.role = role;
+            e.initial = initial;
+            out.push(e);
+        }
+        // Anything the loops leave (a wide part of the island) gets lines.
+        let rest = geom::offset(&wl.inner, -spacing * 0.5 + p.infill_wall_overlap * w);
+        wide.extend(rest);
+    }
+    for l in infill::rectilinear(&wide, angle, spacing, true) {
+        let mut e = ExtrusionPath::new(role, l, false, w);
+        e.initial = initial;
+        out.push(e);
+    }
+    out
+}
+
 fn bridges(solid: &Shapes, fill_area: &Shapes, regions: &LayerRegions, s: &Settings, w: f64) -> (Vec<ExtrusionPath>, Shapes) {
     let p = &s.process;
     let Some(anchor) = &regions.prev_grid else { return (Vec::new(), Vec::new()) };
@@ -558,7 +611,9 @@ fn build_island(obj: &ObjectLayers, t: &BeltTransform, i: usize, regions: &Layer
             sparse.clear();
         }
         if p.infill_density >= 0.999 {
-            solid = geom::union(&solid, &sparse);
+            // All of it solid, as one region: joining the two parts would
+            // leave out the band between them and fill them separately.
+            solid = edge.clone();
             sparse.clear();
         }
         let mut solid_clip = geom::intersection(&fill_area, &geom::offset(&solid, overlap));
@@ -575,16 +630,8 @@ fn build_island(obj: &ObjectLayers, t: &BeltTransform, i: usize, regions: &Layer
         let top_clip = geom::opening(&top_clip, w * 0.5);
         let solid_rest = geom::difference(&solid_clip, &top_clip);
         let angle = if i % 2 == 0 { FRAC_PI_4 } else { -FRAC_PI_4 };
-        for l in infill::rectilinear(&solid_rest, angle, w, true) {
-            let mut e = ExtrusionPath::new(Role::SolidInfill, l, false, w);
-            e.initial = initial;
-            fills.push(e);
-        }
-        for l in infill::rectilinear(&top_clip, angle, w * 0.98, true) {
-            let mut e = ExtrusionPath::new(Role::TopSolid, l, false, w);
-            e.initial = initial;
-            fills.push(e);
-        }
+        fills.extend(solid_fill(&solid_rest, Role::SolidInfill, angle, w, w, p, initial));
+        fills.extend(solid_fill(&top_clip, Role::TopSolid, angle, w * 0.98, w, p, initial));
         if p.ironing && !top_clip.is_empty() {
             let iron_region = geom::offset(&top_clip, -w * 0.5);
             for l in infill::rectilinear(&iron_region, angle + FRAC_PI_2, 0.12, true) {

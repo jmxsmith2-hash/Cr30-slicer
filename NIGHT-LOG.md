@@ -246,3 +246,56 @@ Not changed, on purpose: the wall offsets. In the profile, `i_overlay`'s
 intersection solver accounts for most of them, and that cost comes from the number
 of contour vertices, not from repeated calls: each island needs each offset once.
 Coarser contours would be faster but cost surface accuracy, which isn't worth it.
+
+## 10:05 UTC: skins filled along their strips: fewer gaps, shorter prints
+
+**New measure.** `coverage()` and `skin_gaps()` in `tests/support_quality.rs`, with
+ignored tables: `coverage_table`, `overlap_table`, `skin_gap_table`. They draw every
+line at its real width and measure what part area is left uncovered.
+
+- At 100% infill, even a plain cube was 0.6% gaps.
+- A picture of one layer showed why. On a belt printer, every tilted layer cuts the
+  part's level top and bottom faces, so each layer has a narrow skin strip (~1 mm)
+  along them. That strip was filled with 45° lines: ~30 tiny zig-zags across an
+  18 mm strip, a turn every 0.6 mm, with a triangle of gap at each end against the wall.
+
+**Fixes:**
+1. At 100% infill, the skin strips and the rest were filled as two regions with a
+   band between them. Now it's one region (`layers.rs`).
+2. Solid islands up to ~8 lines wide are filled by the variable-width wall generator
+   (`solid_fill` in `layers.rs`): lines follow the strip at whatever width fits it
+   exactly. A 1 mm strip is now one loop of two long lines. Wider islands keep 45°
+   lines, unchanged.
+
+Results:
+
+| | before | after |
+|---|---|---|
+| skin gaps, cube (mm³) | 66 | 43 |
+| skin gaps, sphere | 47 | 32 |
+| skin gaps, vase with cone roof | 185 | 98 |
+| skin gaps, vase on its side | 62 | 12 |
+| print time, cube | 16m 27s | 15m 41s |
+| print time, wide part | 21m 03s | 18m 14s |
+| print time, tall part | 59m 30s | 57m 30s |
+| print time, sphere | 59m 12s | 57m 34s |
+
+(The gap numbers include the planned open space beside sparse infill; compare
+before with after, not with zero.)
+
+These gaps are inside the part. On a 45° belt the visible top face is made by the
+outer walls' edges, so this is about strength, sealing and print time, not looks.
+
+**Cost:** slicing is 8–14% slower on big models, and ~40–60 ms on small ones (the
+wall generator's thin-section analysis). Worth it for prints minutes shorter.
+
+**Considered and left alone:** raising the infill/wall overlap (15% → 35% closes most
+remaining V-gaps on a cube). It puts noticeably more plastic into the innermost wall
+for internal gaps that don't show, so I kept 15%.
+
+**Checks:**
+- New test `skin_strips_are_filled_along_their_length`: fails on the old code (mean
+  solid segment 0.70 mm), passes now.
+- Full test suite passes; 35/35 self-check runs pass.
+- Random sweep seed 303: 100 runs, 0 failures (3 correct "too big" refusals). Seeds
+  101 and 202 (240 runs, before this change) were also clean.

@@ -40,6 +40,9 @@ works in belt space from the start:
   where you put it.
 - **Belt-aware shells.** World-top and world-bottom surfaces (which appear as edges
   inside each tilted layer) get proper solid skins, plus a solid floor against the belt.
+  Those skins are narrow strips in each layer, so they're filled with variable-width
+  lines that run along the strip, not short zig-zags across it: fewer turns, no gaps
+  where the lines meet the walls, and 2–13% shorter prints for boxy parts.
 - **Long parts and batch production.** The belt never ends: print parts longer than any
   bed, or N copies of the whole plate one after another down the belt.
 - **Multiple objects, each with its own settings.** Put several models on the belt,
