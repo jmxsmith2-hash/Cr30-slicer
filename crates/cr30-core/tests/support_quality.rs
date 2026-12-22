@@ -421,3 +421,134 @@ fn posts_stand_under_the_whole_underside() {
         assert!(worst < 12.0, "{style:?}: a spot under the table is {worst:.1} mm from the nearest post");
     }
 }
+
+/// One support structure: support plastic connected from layer to layer.
+#[derive(Debug, Default, Clone)]
+pub struct Structure {
+    /// Belt it stands on, mm².
+    pub grip: f64,
+    /// Highest point above the belt, mm (world).
+    pub height: f64,
+    /// Support plastic, mm³.
+    pub volume: f64,
+    /// Stands on the part (a cavity floor or a lower surface), not the belt.
+    pub on_part: bool,
+}
+
+/// Support structures, traced through the layers. With `body_only` the
+/// interface sheet under the part is left out, so posts that only meet
+/// through that sheet count as separate structures: the sheet is printed
+/// last, as each post reaches the part, and braces nothing while the post
+/// grows.
+pub fn structures(mesh: &Mesh, s: &Settings, body_only: bool) -> Vec<Structure> {
+    let mut m = mesh.clone();
+    m.place_on_belt(s.printer.bed_width);
+    let r = pipeline::slice(&m, s, &|_, _| {}).unwrap();
+    let t = BeltTransform::new(r.gantry_angle);
+    let w = s.process.line_width;
+    let plan: Vec<LayerPlan> =
+        r.layers.iter().map(|l| LayerPlan { lo: r.z_origin + l.z - l.step * 0.5, step: l.step, height: l.height }).collect();
+    let slices = slice_plan(&MachineMesh::new(&m, &t), &plan);
+    let keep = |ro: Role| if body_only { ro == Role::Support } else { is_support(ro) };
+    let band = vec![vec![vec![[-1e4, -1e4], [1e4, -1e4], [1e4, 0.3], [-1e4, 0.3]]]];
+    // islands of every layer, and union-find over all of them
+    let mut islands: Vec<Vec<Shapes>> = Vec::new();
+    let mut first: Vec<usize> = Vec::new();
+    let mut n = 0;
+    for l in &r.layers {
+        let mat = material(&l.paths, keep);
+        first.push(n);
+        n += mat.len();
+        islands.push(mat.into_iter().map(|sh| vec![sh]).collect());
+    }
+    let mut parent: Vec<usize> = (0..n).collect();
+    fn find(p: &mut Vec<usize>, mut x: usize) -> usize {
+        while p[x] != x {
+            p[x] = p[p[x]];
+            x = p[x];
+        }
+        x
+    }
+    let mut stat = vec![Structure::default(); n];
+    for j in 0..r.layers.len() {
+        let l = &r.layers[j];
+        let ns = if j > 0 { t.normal_shift_dz(l.z - r.layers[j - 1].z) } else { 0.0 };
+        let below: Vec<Shapes> = if j > 0 {
+            islands[j - 1].iter().map(|b| off(&geom::translate(b, 0.0, ns), 0.5 * w)).collect()
+        } else {
+            Vec::new()
+        };
+        let part_below = if j > 0 { off(&geom::translate(&slices[j - 1].shapes, 0.0, ns), 0.5 * w) } else { Vec::new() };
+        for (k, isl) in islands[j].iter().enumerate() {
+            let id = first[j] + k;
+            let st = &mut stat[id];
+            st.grip = geom::shapes_area(&geom::intersection(isl, &band)) / 0.3 * l.step;
+            st.volume = geom::shapes_area(isl) * l.height;
+            st.height = geom::bbox(isl).max[1] * t.sin;
+            st.on_part = !part_below.is_empty() && !geom::intersection(isl, &part_below).is_empty();
+            for (kb, b) in below.iter().enumerate() {
+                if !geom::intersection(isl, b).is_empty() {
+                    let (a, c) = (find(&mut parent, id), find(&mut parent, first[j - 1] + kb));
+                    parent[a] = c;
+                }
+            }
+        }
+    }
+    let mut out: std::collections::BTreeMap<usize, Structure> = Default::default();
+    for id in 0..n {
+        let root = find(&mut parent, id);
+        let e = out.entry(root).or_default();
+        e.grip += stat[id].grip;
+        e.volume += stat[id].volume;
+        e.height = e.height.max(stat[id].height);
+        e.on_part |= stat[id].on_part;
+    }
+    let mut v: Vec<Structure> = out.into_values().filter(|s| s.volume > 0.5).collect();
+    v.sort_by(|a, b| b.volume.total_cmp(&a.volume));
+    v
+}
+
+#[test]
+#[ignore]
+fn structure_table() {
+    let mut list = shapes();
+    // the failed print: a 118 mm vase on a 60 mm foot
+    list.push(("big vase on a foot", mesh_of(&revolve(&[(0.0, 0.0), (30.0, 0.0), (30.0, 6.0), (59.0, 6.0), (59.0, 40.0), (0.0, 40.0)], 96))));
+    let only = std::env::var("SHAPE").ok();
+    for (name, m) in list {
+        if only.as_ref().is_some_and(|o| o != name) { continue; }
+        for style in [SupportStyle::Grid, SupportStyle::Tree] {
+            for body_only in [false, true] {
+                let v = structures(&m, &settings(Some(style)), body_only);
+                if v.is_empty() { continue; }
+                let free = v.iter().filter(|s| s.grip < 1.0 && !s.on_part).count();
+                // worst stance: least belt per mm of height, among belt-standing ones
+                let worst = v.iter().filter(|s| s.grip >= 1.0).map(|s| (s.grip / s.height.max(1.0), s.grip, s.height)).min_by(|a, b| a.0.total_cmp(&b.0));
+                println!("{name:<22} {style:?} {} structures {:>3}  floating {free:>2}  on part {:>2}  grip total {:>6.0}  worst grip/height {:?}",
+                    if body_only { "posts" } else { "all  " }, v.len(), v.iter().filter(|s| s.on_part).count(), v.iter().map(|s| s.grip).sum::<f64>(), worst.map(|w| format!("{:.1} ({:.0} mm² × {:.0} mm)", w.0, w.1, w.2)));
+            }
+        }
+    }
+}
+
+/// Every support structure stands on the belt or on the part by itself, and
+/// stands wide enough for its height. Checked on the posts alone, without
+/// the interface sheet under the part: a print failed on six thin posts
+/// (96 mm² of belt) because a check counted that sheet as holding them up.
+#[test]
+fn supports_stand_without_their_sheet() {
+    let pick = ["vase on a foot", "T, arms across", "shelf facing back", "cone on its tip"];
+    for (name, m) in shapes().into_iter().filter(|s| pick.contains(&s.0)) {
+        for style in [SupportStyle::Grid, SupportStyle::Tree] {
+            let v = structures(&m, &settings(Some(style)), true);
+            assert!(!v.is_empty(), "{name} {style:?}: no support");
+            for st in &v {
+                assert!(st.grip >= 1.0 || st.on_part, "{name} {style:?}: a support structure stands on nothing: {st:?}");
+                if !st.on_part {
+                    // at least ~4 mm² of belt per mm of height
+                    assert!(st.grip >= 4.0 * st.height, "{name} {style:?}: {:.0} mm² of belt under a {:.0} mm support", st.grip, st.height);
+                }
+            }
+        }
+    }
+}

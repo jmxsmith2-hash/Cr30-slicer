@@ -11,16 +11,24 @@ works in belt space from the start:
   slice and G-code coordinates come out directly. Layer height is the real,
   perpendicular layer thickness; the belt advances `layer / sin 45°` per layer.
 - **Belt-aware supports.** Overhangs are measured against the layer they are printed
-  onto, but support columns drop *straight down* onto the belt, and they are printed
-  before the part reaches them on the belt. Level undersides (within about 8° of flat)
-  are always held up, whatever the overhang threshold: on a 45° layer they lean as much
-  as a plain vertical wall, which needs nothing. Use a support blocker where you would
-  rather let one print in the air. Support reaches right up
-  to the edge of an overhang that grows each layer (the XY gap only applies beside the
-  part, not under it), and every support line lands on the layer below. Choose **grid**
-  supports (sturdy) or **tree** supports (branches that merge on the way to the belt and
-  steer around the part: less plastic, smaller scars). Each branch ring sits within half
-  a line of the ring below it, so branches never print on air.
+  onto, but supports stand *straight up* from the belt (or from the model's own floor
+  inside a cavity), and they are printed before the part reaches them on the belt.
+  Level undersides (within about 8° of flat) are always held up, whatever the overhang
+  threshold: on a 45° layer they lean as much as a plain vertical wall, which needs
+  nothing. Use a support blocker where you would rather let one print in the air.
+  - **Grid** supports are sturdy blocks with an outer wall and cross ribs. They reach
+    right up to the edge of an overhang that grows each layer (the XY gap only applies
+    beside the part, not under it).
+  - **Tree** supports are planned in the world, then cut into tilted layers. Tips spread
+    under every overhang (closer together where a roof runs ahead of them), branches
+    lean together and merge into trunks that thicken towards the belt, and neighbouring
+    trunks are tied together with diagonal braces, so they stand as a frame instead of
+    single posts that sway. Less plastic than grid, smaller scars.
+  - Every support stands on a **foot**: a pad on the belt reaching 3 mm round it. A bare
+    post meets the belt in a spot a few lines wide and gets knocked over.
+  - Every support line lands on the layer below; anything that wouldn't is trimmed.
+    The tests check this, and check that each support stands on the belt by itself,
+    with at least 4 mm² of belt per mm of height, not counting the sheet under the part.
 - **Painting.** Paint on the model with a brush: support **enforcers** and **blockers**
   (enforced areas get support even with automatic supports off), **seam here** / **no
   seam** areas, and **fine layers** (the painted heights print with thin layers, the rest
@@ -292,8 +300,10 @@ file and starts printing it, so only run it with the printer idle).
   reshaping offset loops rather than Arachne's full skeletal trapezoidation. Where the
   line count changes, the end of a loop and the start of a centre line can overlap a
   little.
-- Tree supports are generated layer by layer in belt space; they are not yet tuned on
-  real prints, so check them in Preview, and use grid supports for heavy overhangs.
+- The support redesign (feet, braces, ribbed grid) is checked by measurement, not yet
+  by real prints: look at supports in Preview before a long print. Supports inside a
+  cavity stand on the model's floor and can be hard to get out of a narrow opening;
+  paint a blocker there, or turn the part, if you'd rather not.
 - Painting covers supports, seams and fine layers; there is no multi-material painting.
 - Fine-layer paint works on whole layers: anything else on the belt in the same layers
   prints thin there too, not just the painted object.
