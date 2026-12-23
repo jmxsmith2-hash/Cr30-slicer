@@ -486,7 +486,7 @@ mod tests {
                 }).collect());
             }
         }
-        geom::from_contours(&quads, i_overlay::core::fill_rule::FillRule::NonZero)
+        geom::from_contours(&quads)
     }
 
     /// A fin tapering from 0.3 to 3.6 mm passes through every thickness:

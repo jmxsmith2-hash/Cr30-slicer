@@ -540,7 +540,7 @@ pub(super) fn generate(all: &[LayerSlice], ov: &[Shapes], s: &Settings, t: &Belt
             if c.is_empty() {
                 return Vec::new();
             }
-            let b = geom::from_contours(&c, i_overlay::core::fill_rule::FillRule::NonZero);
+            let b = geom::from_contours(&c);
             let b = geom::difference(&geom::intersection(&b, &clip), &keep[i]);
             geom::simplify_shapes(&geom::opening(&geom::difference(&b, &roof[i]), w * 0.4), 0.02)
         })

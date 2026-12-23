@@ -3,7 +3,6 @@
 use crate::belt::BeltTransform;
 use crate::geom::{self, Contour, Point, Shapes};
 use crate::mesh::Mesh;
-use i_overlay::core::fill_rule::FillRule;
 use rayon::prelude::*;
 use crate::geom::HashMap;
 
@@ -262,7 +261,7 @@ pub fn slice_plan(m: &MachineMesh, plan: &[LayerPlan]) -> Vec<LayerSlice> {
                 let contours = slice_plane(m, tris, z);
                 let contours: Vec<Contour> =
                     contours.iter().map(|c| geom::simplify_closed(c, geom::RESOLUTION)).collect();
-                drop_sliver_holes(geom::from_contours(&contours, FillRule::NonZero))
+                drop_sliver_holes(geom::from_contours(&contours))
             };
             LayerSlice { z: z - z0, height: plan[i].height, step: plan[i].step, shapes }
         })
@@ -335,7 +334,7 @@ pub fn paint_regions(m: &MachineMesh, paint: &[u8], tag: u8, plan: &[LayerPlan],
     }
     per_layer
         .into_par_iter()
-        .map(|cs| if cs.is_empty() { Vec::new() } else { geom::from_contours(&cs, FillRule::NonZero) })
+        .map(|cs| if cs.is_empty() { Vec::new() } else { geom::from_contours(&cs) })
         .collect()
 }
 

@@ -2,15 +2,10 @@
 //!
 //! Polygons are stored as `Shapes` (a list of shapes, each shape is an outer
 //! contour followed by its holes). Outer contours are counter-clockwise and
-//! holes are clockwise, which is the convention `i_overlay` produces.
+//! holes are clockwise. Booleans are in `clip`, offsets in `offset`.
 
-use i_overlay::core::fill_rule::FillRule;
-use i_overlay::core::overlay_rule::OverlayRule;
-use i_overlay::float::overlay::OverlayOptions;
-use i_overlay::float::simplify::SimplifyShape;
-use i_overlay::mesh::float::outline::offset::OutlineOffset;
-use i_overlay::mesh::float::stroke::offset::StrokeOffset;
-use i_overlay::mesh::float::style::{LineCap, LineJoin, OutlineStyle, StrokeStyle};
+use crate::clip;
+use crate::offset::{self, Join};
 
 pub type Point = [f64; 2];
 pub type Contour = Vec<Point>;
@@ -20,63 +15,66 @@ pub type Shapes = Vec<Shape>;
 /// Minimum area kept after a boolean operation, in mm².
 const MIN_AREA: f64 = 1e-4;
 
-fn opts() -> OverlayOptions<f64> {
-    let mut o = OverlayOptions::<f64>::default();
-    o.min_output_area = MIN_AREA;
-    o
-}
+/// Offsets run corners out to a point down to this inside angle (about 86°).
+const MITER_MIN_ANGLE: f64 = 1.5;
 
 /// Build clean shapes from a soup of closed contours (non-zero fill).
-pub fn from_contours(contours: &[Contour], fill: FillRule) -> Shapes {
-    let valid: Vec<Contour> = contours.iter().filter(|c| c.len() >= 3).cloned().collect();
-    if valid.is_empty() {
-        return Vec::new();
-    }
-    valid.simplify_shape_custom(fill, opts(), Default::default())
+pub fn from_contours(contours: &[Contour]) -> Shapes {
+    clip::combine(contours, [], |w, _| w != 0, MIN_AREA)
 }
 
-fn overlay(a: &Shapes, b: &Shapes, rule: OverlayRule) -> Shapes {
-    if a.is_empty() {
-        return match rule {
-            OverlayRule::Union | OverlayRule::Xor => b.clone(),
-            _ => Vec::new(),
-        };
-    }
-    if b.is_empty() {
-        return match rule {
-            OverlayRule::Intersect => Vec::new(),
-            _ => a.clone(),
-        };
-    }
-    let mut ov = i_overlay::float::overlay::FloatOverlay::<Point>::with_subj_and_clip_custom(
-        a,
-        b,
-        opts(),
-        Default::default(),
-    );
-    ov.overlay(rule, FillRule::NonZero)
+fn flat(s: &Shapes) -> impl Iterator<Item = &Contour> {
+    s.iter().flatten()
 }
 
 pub fn union(a: &Shapes, b: &Shapes) -> Shapes {
-    overlay(a, b, OverlayRule::Union)
+    if a.is_empty() {
+        return b.clone();
+    }
+    if b.is_empty() {
+        return a.clone();
+    }
+    clip::combine(flat(a), flat(b), |x, y| x != 0 || y != 0, MIN_AREA)
 }
 
 pub fn union_all(list: &[Shapes]) -> Shapes {
-    let contours: Vec<Contour> = list.iter().flatten().flatten().cloned().collect();
-    if contours.is_empty() {
-        return Vec::new();
-    }
     // Holes are clockwise, so non-zero winding unions them correctly only if
     // each shape is self-consistent, which our shapes are.
-    contours.simplify_shape_custom(FillRule::NonZero, opts(), Default::default())
+    clip::combine(list.iter().flatten().flatten(), [], |w, _| w != 0, MIN_AREA)
+}
+
+/// The contours of `b` whose box touches the box of `a`. The others cannot
+/// change anything inside `a`.
+fn near<'a>(b: &'a Shapes, a: &Shapes) -> Vec<&'a Contour> {
+    let box_a = bbox(a);
+    flat(b)
+        .filter(|c| {
+            let mut x = BBox::empty();
+            c.iter().for_each(|&p| x.add(p));
+            x.min[0] <= box_a.max[0] && x.max[0] >= box_a.min[0] && x.min[1] <= box_a.max[1] && x.max[1] >= box_a.min[1]
+        })
+        .collect()
 }
 
 pub fn difference(a: &Shapes, b: &Shapes) -> Shapes {
-    overlay(a, b, OverlayRule::Difference)
+    if a.is_empty() {
+        return Vec::new();
+    }
+    if b.is_empty() {
+        return a.clone();
+    }
+    clip::combine(flat(a), near(b, a), |x, y| x != 0 && y == 0, MIN_AREA)
 }
 
 pub fn intersection(a: &Shapes, b: &Shapes) -> Shapes {
-    overlay(a, b, OverlayRule::Intersect)
+    if a.is_empty() || b.is_empty() {
+        return Vec::new();
+    }
+    let other = near(b, a);
+    if other.is_empty() {
+        return Vec::new();
+    }
+    clip::combine(flat(a), other, |x, y| x != 0 && y != 0, MIN_AREA)
 }
 
 /// Offset shapes by `delta` (positive grows, negative shrinks).
@@ -92,25 +90,30 @@ pub fn offset(shapes: &Shapes, delta: f64) -> Shapes {
     // tips spike out ~3·delta: outer walls poked past sharp corners of the
     // part, and a sliver hole's spikes carved the infill region away beside
     // it. Square and blunter corners stay exactly sharp.
-    let style = OutlineStyle::new(delta).line_join(LineJoin::Miter(1.5));
-    let r = shapes.outline_custom(&style, opts());
+    // Jitter too small to survive the clean-up below would still make the
+    // offset do a lot of work untangling it, so it is taken out first.
+    let shapes = simplify_shapes(shapes, RESOLUTION * 0.5);
+    let r = offset::offset(&shapes, delta, Join::Miter { min_angle: MITER_MIN_ANGLE }, MIN_AREA);
     simplify_shapes(&r, RESOLUTION)
+}
+
+/// Offset with rounded corners: exactly growing or shrinking by a disc, to
+/// within `step` radians of arc per point.
+pub fn offset_round(shapes: &Shapes, delta: f64, step: f64) -> Shapes {
+    if shapes.is_empty() || delta.abs() < 1e-9 {
+        return shapes.clone();
+    }
+    offset::offset(shapes, delta, Join::Round { step }, MIN_AREA)
 }
 
 /// The area covered by open polylines drawn `width` wide with round ends.
 pub fn stroke(lines: &[Vec<Point>], width: f64) -> Shapes {
-    let lines: Vec<&Vec<Point>> = lines.iter().filter(|l| l.len() >= 2).collect();
-    if lines.is_empty() || width <= 0.0 {
+    if width <= 0.0 {
         return Vec::new();
     }
     let r = width * 0.5;
-    let angle = (2.0 * (1.0 - RESOLUTION / r).clamp(-1.0, 1.0).acos()).max(0.1);
-    let style = StrokeStyle::new(width)
-        .start_cap(LineCap::Round(angle))
-        .end_cap(LineCap::Round(angle))
-        .line_join(LineJoin::Round(angle));
-    let paths: Vec<Vec<Point>> = lines.into_iter().cloned().collect();
-    paths.stroke(style, false)
+    let step = (2.0 * (1.0 - RESOLUTION / r).clamp(-1.0, 1.0).acos()).max(0.1);
+    offset::stroke(lines, r, step, MIN_AREA)
 }
 
 /// Contour resolution, mm. Same order as other slicers use; far below what a

@@ -18,7 +18,6 @@ use cr30_core::paths::{ExtrusionPath, Role};
 use cr30_core::settings::{Settings, SupportStyle};
 use cr30_core::slice::{slice_plan, LayerPlan, MachineMesh};
 use cr30_core::{pipeline, Mesh};
-use i_overlay::core::fill_rule::FillRule;
 
 type Tri = [[f64; 3]; 3];
 
@@ -100,12 +99,7 @@ pub fn shapes() -> Vec<(&'static str, Mesh)> {
 
 /// Offset with round joins (exact growing and shrinking by a disc).
 fn off(shapes: &Shapes, d: f64) -> Shapes {
-    use i_overlay::mesh::float::outline::offset::OutlineOffset;
-    use i_overlay::mesh::float::style::{LineJoin, OutlineStyle};
-    if shapes.is_empty() || d.abs() < 1e-9 {
-        return shapes.clone();
-    }
-    shapes.outline(&OutlineStyle::new(d).line_join(LineJoin::Round(0.05)))
+    geom::offset_round(shapes, d, 0.05)
 }
 
 fn open_(shapes: &Shapes, d: f64) -> Shapes {
@@ -141,7 +135,7 @@ fn material(paths: &[ExtrusionPath], keep: impl Fn(Role) -> bool) -> Shapes {
     if quads.is_empty() {
         return Vec::new();
     }
-    geom::from_contours(&quads, FillRule::NonZero)
+    geom::from_contours(&quads)
 }
 
 fn is_support(r: Role) -> bool {
