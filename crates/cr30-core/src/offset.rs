@@ -12,9 +12,10 @@ use crate::geom::{Contour, Point, Shapes};
 /// How to close the gap that opens at a corner.
 #[derive(Clone, Copy)]
 pub enum Join {
-    /// Run the two edges out to a sharp point. Corners with an inside angle
-    /// under `min_angle` (radians) are instead cut off square, the offset
-    /// distance away from the corner.
+    /// Run the two edges out to a sharp point. At corners with an inside angle
+    /// under `min_angle` (radians), run each only as far as it would go for a
+    /// corner of exactly that angle, then join them straight across, so a
+    /// thin tip cannot spike far out.
     Miter { min_angle: f64 },
     /// An arc with at most `step` radians between points.
     Round { step: f64 },
@@ -70,7 +71,7 @@ fn raw(c: &[Point], d: f64, join: Join) -> Contour {
                     if std::f64::consts::PI - angle >= min_angle {
                         out.push(meet());
                     } else {
-                        let s = d.abs() * (angle / 4.0).tan();
+                        let s = d.abs() / (min_angle / 2.0).tan();
                         out.push(add(add(v, n1, d), u1, s));
                         out.push(add(add(v, n2, d), u2, -s));
                     }

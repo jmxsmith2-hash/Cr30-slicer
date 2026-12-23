@@ -14,16 +14,12 @@
 //!    contours and sort the holes into their outlines.
 
 use crate::geom::{Contour, HashMap, Point, Shapes};
-use std::collections::HashSet;
-use std::hash::BuildHasherDefault;
 
 /// Grid units per mm.
 const SCALE: f64 = 1e5;
 
 /// An integer point. Ordered by x, then y (the order of the sweep).
 type P = (i64, i64);
-
-type PointSet = HashSet<P, BuildHasherDefault<std::collections::hash_map::DefaultHasher>>;
 
 /// An edge from `a` to `b` with `a < b`. `w[k]` is how much crossing it
 /// upwards (to the left of a→b) changes the winding number of input `k`.
@@ -237,10 +233,11 @@ impl Buckets {
 
 /// Snap round `edges` until no two cross and none runs through another's end.
 fn snap_round(mut edges: Vec<Edge>) -> Vec<Edge> {
-    let mut hot: PointSet = PointSet::default();
+    // Every vertex and crossing so far; repeats are removed each round.
+    let mut hot: Vec<P> = Vec::with_capacity(edges.len() * 2 + 16);
     for e in &edges {
-        hot.insert(e.a);
-        hot.insert(e.b);
+        hot.push(e.a);
+        hot.push(e.b);
     }
     // Bending edges can make new crossings, so repeat until nothing moves.
     // It settles in one or two rounds; the limit is only a backstop.
@@ -255,8 +252,12 @@ fn snap_round(mut edges: Vec<Edge>) -> Vec<Edge> {
                 let e = &edges[i as usize];
                 for &j in &list[k + 1..] {
                     let f = &edges[j as usize];
-                    // Apart in x or y: cannot cross.
+                    // Neighbours, or apart in x or y: cannot cross.
                     if (!e.moved && !f.moved)
+                        || e.a == f.a
+                        || e.a == f.b
+                        || e.b == f.a
+                        || e.b == f.b
                         || e.b.0 <= f.a.0
                         || f.b.0 <= e.a.0
                         || e.a.1.max(e.b.1) < f.a.1.min(f.b.1)
@@ -265,28 +266,49 @@ fn snap_round(mut edges: Vec<Edge>) -> Vec<Edge> {
                         continue;
                     }
                     if let Some(p) = crossing(e, f) {
-                        hot.insert(p);
+                        hot.push(p);
                     }
                 }
             }
         }
-        let mut pixels: Vec<(usize, P)> = hot.iter().map(|&p| (grid.cell_of(p), p)).collect();
-        pixels.sort_unstable();
-        let mut first = vec![0u32; grid.nx * grid.ny + 1];
-        for &(c, _) in &pixels {
-            first[c + 1] += 1;
+        // Sort the points into the buckets, dropping repeats.
+        let cells = grid.nx * grid.ny;
+        let mut first = vec![0u32; cells + 1];
+        for &p in &hot {
+            first[grid.cell_of(p) + 1] += 1;
         }
-        for i in 0..grid.nx * grid.ny {
+        for i in 0..cells {
             first[i + 1] += first[i];
         }
+        let mut pixels: Vec<P> = vec![(0, 0); hot.len()];
+        let mut at = first.clone();
+        for &p in &hot {
+            let c = grid.cell_of(p);
+            pixels[at[c] as usize] = p;
+            at[c] += 1;
+        }
+        hot.clear();
+        for c in 0..cells {
+            let bucket = &mut pixels[first[c] as usize..first[c + 1] as usize];
+            bucket.sort_unstable();
+            first[c] = hot.len() as u32;
+            for (i, &p) in bucket.iter().enumerate() {
+                if i == 0 || p != bucket[i - 1] {
+                    hot.push(p);
+                }
+            }
+        }
+        first[cells] = hot.len() as u32;
         let mut out: Vec<Edge> = Vec::with_capacity(edges.len() + 16);
         let mut found: Vec<P> = Vec::new();
         let mut moved = false;
         for e in &edges {
             found.clear();
+            let (low, high) = (e.a.1.min(e.b.1), e.a.1.max(e.b.1));
             grid.cells(e, |c| {
-                for &(_, p) in &pixels[first[c] as usize..first[c + 1] as usize] {
-                    if p != e.a && p != e.b && passes(e, p) {
+                for &p in &hot[first[c] as usize..first[c + 1] as usize] {
+                    // Outside the edge's box first: the cheap test.
+                    if p.0 >= e.a.0 && p.0 <= e.b.0 && p.1 >= low && p.1 <= high && p != e.a && p != e.b && passes(e, p) {
                         found.push(p);
                     }
                 }
@@ -391,6 +413,7 @@ fn walk(mut arcs: Vec<(P, P)>) -> Vec<Vec<P>> {
         }
         let mut ring: Vec<P> = Vec::new();
         let mut cur = first;
+        let mut branched = false;
         loop {
             used[cur] = true;
             let (u, v) = arcs[cur];
@@ -412,6 +435,7 @@ fn walk(mut arcs: Vec<(P, P)>) -> Vec<Vec<P>> {
             };
             let lo = arcs.partition_point(|a| a.0 < v);
             let mut best: Option<usize> = None;
+            branched |= lo + 1 < arcs.len() && arcs[lo + 1].0 == v;
             for k in (lo..arcs.len()).take_while(|&k| arcs[k].0 == v) {
                 if used[k] && k != first {
                     continue;
@@ -433,7 +457,11 @@ fn walk(mut arcs: Vec<(P, P)>) -> Vec<Vec<P>> {
                 _ => break,
             }
         }
-        split_pinches(ring, &mut contours);
+        if branched {
+            split_pinches(ring, &mut contours);
+        } else {
+            contours.push(ring);
+        }
     }
     contours
 }

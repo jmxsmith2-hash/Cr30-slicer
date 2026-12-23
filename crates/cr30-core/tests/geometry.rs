@@ -118,9 +118,9 @@ fn offsets_match_distance() {
                 let want = signed < d;
                 let got = winding(&flat(&exact), p) != 0;
                 assert_eq!(got, want, "round offset: round {round} kind {kind} d {d} p {p:?} signed {signed}\n{a:?}");
-                // mitred joins only differ near corners, within sqrt(2)*|d|
+                // mitred joins only differ near corners, within 1.5*|d|
                 let got = winding(&flat(&mitred), p) != 0;
-                let far = (signed - d).abs() > mag * 0.45 + 0.03;
+                let far = (signed - d).abs() > mag * 0.5 + 0.03;
                 if far { assert_eq!(got, want, "mitre offset: round {round} kind {kind} d {d} p {p:?} signed {signed}\n{a:?}"); }
             }
         }

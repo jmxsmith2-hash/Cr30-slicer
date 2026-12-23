@@ -11,8 +11,10 @@ The slicing geometry is this project's own code. No slicing library is used.
 
 Key sizes:
 
-- Corners sharper than 1.5 rad (about 86°) are cut off square when offsetting; blunter ones stay sharp.
+- Corners sharper than 1.5 rad (about 86°) are cut across when offsetting; blunter ones stay sharp.
 - Results under 1e-4 mm² are dropped; offset output is simplified to 0.0125 mm.
+- Shrinking stops 2e-5 mm short, so a stretch exactly one line wide (a support foot)
+  keeps its line.
 
 `tests/geometry.rs` checks booleans, offsets and thick lines against brute force.
 

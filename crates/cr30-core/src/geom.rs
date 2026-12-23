@@ -15,6 +15,10 @@ pub type Shapes = Vec<Shape>;
 /// Minimum area kept after a boolean operation, in mm².
 const MIN_AREA: f64 = 1e-4;
 
+/// Width, mm (twice over), left of a stretch that shrinking would otherwise
+/// close up exactly.
+const KEEP_HAIRLINE: f64 = 2e-5;
+
 /// Offsets run corners out to a point down to this inside angle (about 86°).
 const MITER_MIN_ANGLE: f64 = 1.5;
 
@@ -85,15 +89,18 @@ pub fn offset(shapes: &Shapes, delta: f64) -> Shapes {
     if delta.abs() < 1e-9 {
         return shapes.clone();
     }
-    // Corners sharper than ~86° are cut off about `delta` past the corner,
-    // close to where a true (round) offset reaches. A looser limit let thin
+    // Corners sharper than ~86° are cut off about 1.5·`delta` from the corner,
+    // near where a true (round) offset reaches. A looser limit let thin
     // tips spike out ~3·delta: outer walls poked past sharp corners of the
     // part, and a sliver hole's spikes carved the infill region away beside
     // it. Square and blunter corners stay exactly sharp.
     // Jitter too small to survive the clean-up below would still make the
     // offset do a lot of work untangling it, so it is taken out first.
     let shapes = simplify_shapes(shapes, RESOLUTION * 0.5);
-    let r = offset::offset(&shapes, delta, Join::Miter { min_angle: MITER_MIN_ANGLE }, MIN_AREA);
+    // Shrinking stops a hair short, so a stretch exactly as wide as the line
+    // about to be drawn in it (a support foot, say) keeps that line.
+    let reach = if delta < 0.0 { delta + KEEP_HAIRLINE } else { delta };
+    let r = offset::offset(&shapes, reach, Join::Miter { min_angle: MITER_MIN_ANGLE }, MIN_AREA);
     simplify_shapes(&r, RESOLUTION)
 }
 
@@ -103,7 +110,7 @@ pub fn offset_round(shapes: &Shapes, delta: f64, step: f64) -> Shapes {
     if shapes.is_empty() || delta.abs() < 1e-9 {
         return shapes.clone();
     }
-    offset::offset(shapes, delta, Join::Round { step }, MIN_AREA)
+    offset::offset(&simplify_shapes(shapes, RESOLUTION * 0.25), delta, Join::Round { step }, MIN_AREA)
 }
 
 /// The area covered by open polylines drawn `width` wide with round ends.
