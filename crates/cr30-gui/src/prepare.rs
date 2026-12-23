@@ -506,13 +506,19 @@ impl App {
                     ui.close();
                     if let Some(p) = rfd::FileDialog::new().add_filter("Profile", &["toml"]).pick_file() {
                         match std::fs::read_to_string(&p).map_err(|e| e.to_string()).and_then(|t| Settings::from_toml(&t).map_err(|e| e.to_string())) {
-                            Ok(s) => {
-                                let host = self.settings.printer.moonraker_host.clone();
-                                self.settings = s;
-                                if self.settings.printer.moonraker_host.is_empty() {
-                                    self.settings.printer.moonraker_host = host;
+                            Ok(mut s) => {
+                                // A profile picked here brings its G-code, but not where uploads go.
+                                if !self.settings.printer.moonraker_host.is_empty() {
+                                    s.keep_machine(&self.settings.printer, false);
                                 }
-                                self.toast(format!("Loaded {}", file_name(&p)), Tone::Good);
+                                let gcode = |s: &Settings| (s.printer.start_gcode.clone(), s.printer.end_gcode.clone());
+                                let changed = gcode(&s) != gcode(&self.settings);
+                                self.settings = s;
+                                if changed {
+                                    self.toast(format!("Loaded {}. It changes the start and end G-code: check them in Printer setup", file_name(&p)), Tone::Warn);
+                                } else {
+                                    self.toast(format!("Loaded {}", file_name(&p)), Tone::Good);
+                                }
                             }
                             Err(e) => self.error(format!("Couldn't load the profile: {e}")),
                         }

@@ -9,9 +9,10 @@ use crate::pipeline::{BeltChange, Plate, PlateObject};
 use crate::settings::{ObjectOverrides, Settings};
 use serde::{Deserialize, Serialize};
 use std::fmt::Write as _;
-use std::io::{Cursor, Read, Write};
+use std::io::{Cursor, Write};
 
 const PROJECT_FILE: &str = "Metadata/cr30_project.toml";
+const MAX_PROJECT_TEXT: u64 = 256 << 20;
 
 #[derive(Serialize, Deserialize, Default)]
 struct ProjectFile {
@@ -152,7 +153,7 @@ pub fn load_3mf(data: &[u8]) -> Result<LoadedProject, MeshError> {
     if let Ok(mut zip) = zip::ZipArchive::new(Cursor::new(data)) {
         if let Ok(mut f) = zip.by_name(PROJECT_FILE) {
             let mut text = String::new();
-            if f.read_to_string(&mut text).is_ok() {
+            if crate::mesh::read_capped(&mut f, &mut { MAX_PROJECT_TEXT }, &mut text).is_ok() {
                 proj = toml::from_str::<ProjectFile>(&text).ok();
                 if let Some(p) = proj.as_mut() {
                     p.settings.migrate();

@@ -70,7 +70,10 @@ fn base_settings(inputs: &[PathBuf], config: Option<&str>, preset: Option<&str>)
     } else if let [only] = inputs {
         if only.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("3mf")) {
             let data = std::fs::read(only).map_err(|e| format!("{}: {e}", only.display()))?;
-            if let Some(ps) = cr30_core::project::load_3mf(&data).ok().and_then(|p| p.settings) {
+            if let Some(mut ps) = cr30_core::project::load_3mf(&data).ok().and_then(|p| p.settings) {
+                if ps.keep_machine(&s.printer, true) {
+                    eprintln!("note: used the default start and end G-code, not the project's (pass -c with a profile to use your own)");
+                }
                 s = ps;
             }
         }

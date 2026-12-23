@@ -1057,6 +1057,33 @@ impl Settings {
         out
     }
 
+    /// Settings read from a file someone else may have made keep this
+    /// computer's Sonic Pad address, and (with `gcode`) its start and end
+    /// G-code too: that text runs on the printer as it stands. `own` is the
+    /// printer in use; if it speaks another firmware than the file, that
+    /// firmware's default G-code is used. True when the file's G-code was
+    /// left out.
+    pub fn keep_machine(&mut self, own: &PrinterSettings, gcode: bool) -> bool {
+        let pr = &mut self.printer;
+        pr.moonraker_host = own.moonraker_host.clone();
+        if !gcode {
+            return false;
+        }
+        let (start, end) = if own.firmware == pr.firmware {
+            (own.start_gcode.clone(), own.end_gcode.clone())
+        } else {
+            let start = match pr.firmware {
+                Firmware::Klipper => DEFAULT_START_KLIPPER,
+                Firmware::Marlin => DEFAULT_START_MARLIN,
+            };
+            (start.to_string(), DEFAULT_END.to_string())
+        };
+        let differed = pr.start_gcode != start || pr.end_gcode != end;
+        pr.start_gcode = start;
+        pr.end_gcode = end;
+        differed
+    }
+
     /// Bring settings saved by older versions up to date.
     pub fn migrate(&mut self) {
         let pr = &mut self.printer;

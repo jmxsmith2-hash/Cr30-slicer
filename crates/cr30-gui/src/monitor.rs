@@ -152,7 +152,9 @@ impl Monitor {
     }
 
     pub fn remove_queued(&self, id: &str) {
-        let (h, sh, id) = (self.host.clone(), self.shared.clone(), id.to_string());
+        // The id comes from the printer's reply: only what an id is made of goes back into an address.
+        let id: String = id.chars().filter(|c| c.is_ascii_alphanumeric() || "-_".contains(*c)).collect();
+        let (h, sh) = (self.host.clone(), self.shared.clone());
         std::thread::spawn(move || {
             let url = format!("{}/server/job_queue/job?job_ids={id}", base_url(&h));
             let r = match read_reply(&url, agent().delete(&url).call()) {

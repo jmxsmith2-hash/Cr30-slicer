@@ -5,6 +5,10 @@ on:
   pull_request:
   workflow_dispatch:
 
+# the build only reads the code: no step gets a right to change the repository
+permissions:
+  contents: read
+
 jobs:
   test:
     runs-on: ubuntu-latest
