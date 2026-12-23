@@ -650,3 +650,25 @@ Batch of 50 T-shapes with the app's own settings (tree supports, gyroid, 3 walls
   toolpaths (already parallel). The only big win would be slicing one copy and repeating it,
   but copies share layers at the slant, so that is a redesign, not a safe fix. With grid
   supports a copy costs about 40 ms.
+
+## 00:17 UTC (Dec 23): finished state
+
+Final checks on 4fad456 plus this README note:
+- `cargo test --release --workspace`: all pass (core 93 + 1 ignored, cli 4, determinism,
+  fuzz 6, odd models, profiles, support quality 10, GUI 6). No build warnings.
+- Slow ignored tests: support quality tables 9/9 pass. Live Sonic Pad tests against
+  `tools/mock_moonraker.py` 2/2 pass (`CR30_MOCK=1 CR30_MOONRAKER=127.0.0.1`).
+- Self-check run (35 G-code files: Klipper and Marlin, every material, every calibration
+  print, supports, trees, arcs, adaptive layers, scarf, brims, copies, multi-object):
+  35/35 pass.
+- README: big batches with tree supports cost about 1 s per copy; added under Limitations.
+- `dist/cr30-slicer-windows.zip` (untracked) rebuilt at 00:16: both exes, README, 8 profiles.
+  It's cross-compiled here; there is no Windows machine or Wine to start it on.
+
+Still needs a person:
+- A real print on the CR-30. The supports redesign, thin pins, scarf seams and the
+  reversed-belt moves are checked by measurement and the self-check, not on a printer.
+  Follow "A safe first test" in the README.
+- Start the Windows build on Windows once (it has only been cross-compiled and tested on Linux).
+- Point the app at the real Sonic Pad: only the mock server has been tested.
+- The branch has not been merged; merge, PR and release are left to you.

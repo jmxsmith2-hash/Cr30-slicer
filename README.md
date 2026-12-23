@@ -330,6 +330,9 @@ file and starts printing it, so only run it with the printer idle).
   by real prints: look at supports in Preview before a long print. Supports inside a
   cavity stand on the model's floor and can be hard to get out of a narrow opening;
   paint a blocker there, or turn the part, if you'd rather not.
+- Big batches with tree supports are slow to slice: about 1 s per copy of a small
+  part (50 copies take about a minute and up to 1 GB of memory). Grid supports cost about
+  40 ms per copy.
 - Painting covers supports, seams and fine layers; there is no multi-material painting.
 - Fine-layer paint works on whole layers: anything else on the belt in the same layers
   prints thin there too, not just the painted object.
