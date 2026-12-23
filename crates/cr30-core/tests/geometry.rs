@@ -127,6 +127,15 @@ fn offsets_match_distance() {
     }
 }
 
+/// A sliver too thin to see still grows into a band.
+#[test]
+fn a_sliver_grows_into_a_band() {
+    let s = geom::from_contours(&[vec![[0.0, 0.0], [8.0, 0.0], [8.0, 0.002], [0.0, 0.002]]]);
+    for r in [geom::offset(&s, 0.45), geom::offset_round(&s, 0.45, 0.05)] {
+        assert!(geom::shapes_area(&r) > 7.0, "{}", geom::shapes_area(&r));
+    }
+}
+
 #[test]
 fn strokes_match_distance() {
     let mut r = Rng(777);

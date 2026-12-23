@@ -96,12 +96,34 @@ pub fn offset(shapes: &Shapes, delta: f64) -> Shapes {
     // it. Square and blunter corners stay exactly sharp.
     // Jitter too small to survive the clean-up below would still make the
     // offset do a lot of work untangling it, so it is taken out first.
-    let shapes = simplify_shapes(shapes, RESOLUTION * 0.5);
+    let shapes = calm(shapes, RESOLUTION * 0.5);
     // Shrinking stops a hair short, so a stretch exactly as wide as the line
     // about to be drawn in it (a support foot, say) keeps that line.
     let reach = if delta < 0.0 { delta + KEEP_HAIRLINE } else { delta };
     let r = offset::offset(&shapes, reach, Join::Miter { min_angle: MITER_MIN_ANGLE }, MIN_AREA);
     simplify_shapes(&r, RESOLUTION)
+}
+
+/// Simplify contours before an offset, but never a sliver away: however thin,
+/// it grows into a band (or, as a hole, opens one), so a contour that would
+/// lose half its area stays as it was.
+fn calm(shapes: &Shapes, tol: f64) -> Shapes {
+    shapes
+        .iter()
+        .map(|sh| {
+            sh.iter()
+                .map(|c| {
+                    let s = simplify_closed(c, tol);
+                    let (before, after) = (signed_area(c), signed_area(&s));
+                    if s.len() >= 3 && after * before > 0.0 && (after - before).abs() < 0.5 * before.abs() {
+                        s
+                    } else {
+                        c.clone()
+                    }
+                })
+                .collect()
+        })
+        .collect()
 }
 
 /// Offset with rounded corners: exactly growing or shrinking by a disc, to
@@ -110,7 +132,7 @@ pub fn offset_round(shapes: &Shapes, delta: f64, step: f64) -> Shapes {
     if shapes.is_empty() || delta.abs() < 1e-9 {
         return shapes.clone();
     }
-    offset::offset(&simplify_shapes(shapes, RESOLUTION * 0.25), delta, Join::Round { step }, MIN_AREA)
+    offset::offset(&calm(shapes, RESOLUTION * 0.25), delta, Join::Round { step }, MIN_AREA)
 }
 
 /// The area covered by open polylines drawn `width` wide with round ends.

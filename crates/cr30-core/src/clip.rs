@@ -152,6 +152,16 @@ fn passes(e: &Edge, h: P) -> bool {
     gap > 0 || (gap == 0 && !lo.open && !hi.open)
 }
 
+/// One edge in a bucket, with its box alongside so that far pairs are
+/// dismissed without going back to the edge.
+#[derive(Clone, Copy)]
+struct Entry {
+    min: P,
+    max: P,
+    edge: u32,
+    moved: bool,
+}
+
 /// A uniform grid of buckets for finding edges near one another.
 struct Buckets {
     min: P,
@@ -160,7 +170,7 @@ struct Buckets {
     ny: usize,
     /// Bucket `i` holds `items[start[i]..start[i + 1]]`.
     start: Vec<u32>,
-    items: Vec<u32>,
+    items: Vec<Entry>,
 }
 
 impl Buckets {
@@ -171,7 +181,7 @@ impl Buckets {
         for e in edges {
             min = (min.0.min(e.a.0), min.1.min(e.a.1.min(e.b.1)));
             max = (max.0.max(e.b.0), max.1.max(e.a.1.max(e.b.1)));
-            len += (e.b.0 - e.a.0).abs().max((e.b.1 - e.a.1).abs());
+            len += (e.b.0 - e.a.0).max((e.b.1 - e.a.1).abs());
         }
         let n = edges.len().max(1);
         let (w, h) = ((max.0 - min.0).max(1), (max.1 - min.1).max(1));
@@ -190,33 +200,48 @@ impl Buckets {
         for i in 0..nx * ny {
             g.start[i + 1] += g.start[i];
         }
-        g.items = vec![0; pairs.len()];
+        g.items = vec![Entry { min: (0, 0), max: (0, 0), edge: 0, moved: false }; pairs.len()];
         let mut at = g.start.clone();
         for (c, i) in pairs {
-            g.items[at[c as usize] as usize] = i;
+            let e = &edges[i as usize];
+            g.items[at[c as usize] as usize] =
+                Entry { min: (e.a.0, e.a.1.min(e.b.1)), max: (e.b.0, e.a.1.max(e.b.1)), edge: i, moved: e.moved };
             at[c as usize] += 1;
         }
         g
     }
 
-    fn cell_of(&self, p: P) -> usize {
-        ((p.1 - self.min.1) / self.size) as usize * self.nx + ((p.0 - self.min.0) / self.size) as usize
+    fn col(&self, x: i64) -> usize {
+        (((x - self.min.0) / self.size).max(0) as usize).min(self.nx - 1)
     }
 
-    fn get(&self, cell: usize) -> &[u32] {
+    fn row(&self, y: i64) -> usize {
+        (((y - self.min.1) / self.size).max(0) as usize).min(self.ny - 1)
+    }
+
+    fn get(&self, cell: usize) -> &[Entry] {
         &self.items[self.start[cell] as usize..self.start[cell + 1] as usize]
     }
 
-    /// Visit every bucket the edge comes within a unit of, column by column.
+    /// Visit every bucket the edge comes within a unit of.
     fn cells(&self, e: &Edge, mut visit: impl FnMut(usize)) {
-        let col = |x: i64| (((x - self.min.0) / self.size).max(0) as usize).min(self.nx - 1);
-        let row = |y: i64| (((y - self.min.1) / self.size).max(0) as usize).min(self.ny - 1);
-        let (c0, c1) = (col(e.a.0 - 1), col(e.b.0 + 1));
         let (lo, hi) = (e.a.1.min(e.b.1), e.a.1.max(e.b.1));
+        let (c0, c1) = (self.col(e.a.0 - 1), self.col(e.b.0 + 1));
+        let (r0, r1) = (self.row(lo - 1), self.row(hi + 1));
+        // In one column or one row, which most edges are, its box is exact.
+        if c0 == c1 || r0 == r1 {
+            for cy in r0..=r1 {
+                for cx in c0..=c1 {
+                    visit(cy * self.nx + cx);
+                }
+            }
+            return;
+        }
+        // Otherwise follow it column by column.
         let slope = if e.b.0 > e.a.0 { (e.b.1 - e.a.1) as f64 / (e.b.0 - e.a.0) as f64 } else { 0.0 };
         for cx in c0..=c1 {
             let (mut y0, mut y1) = (lo, hi);
-            if c0 != c1 && e.b.0 > e.a.0 {
+            if e.b.0 > e.a.0 {
                 let left = (self.min.0 + cx as i64 * self.size - 1).max(e.a.0);
                 let right = (self.min.0 + (cx as i64 + 1) * self.size + 1).min(e.b.0);
                 let u = e.a.1 as f64 + (left - e.a.0) as f64 * slope;
@@ -224,102 +249,90 @@ impl Buckets {
                 y0 = (u.min(v).floor() as i64).max(lo);
                 y1 = (u.max(v).ceil() as i64).min(hi);
             }
-            for cy in row(y0 - 1)..=row(y1 + 1) {
+            for cy in self.row(y0 - 1)..=self.row(y1 + 1) {
                 visit(cy * self.nx + cx);
             }
         }
     }
 }
 
+/// Note that edge `i` has to bend to `p`, if it runs through that cell.
+#[inline]
+fn touch(e: &Entry, edges: &[Edge], p: P, hits: &mut Vec<(u32, P)>) {
+    // Outside the edge's box first: the cheap test.
+    if p.0 >= e.min.0 && p.0 <= e.max.0 && p.1 >= e.min.1 && p.1 <= e.max.1 {
+        let edge = &edges[e.edge as usize];
+        if p != edge.a && p != edge.b && passes(edge, p) {
+            hits.push((e.edge, p));
+        }
+    }
+}
+
 /// Snap round `edges` until no two cross and none runs through another's end.
 fn snap_round(mut edges: Vec<Edge>) -> Vec<Edge> {
-    // Every vertex and crossing so far; repeats are removed each round.
-    let mut hot: Vec<P> = Vec::with_capacity(edges.len() * 2 + 16);
-    for e in &edges {
-        hot.push(e.a);
-        hot.push(e.b);
-    }
+    let mut hits: Vec<(u32, P)> = Vec::new();
+    let mut crossings: Vec<P> = Vec::new();
     // Bending edges can make new crossings, so repeat until nothing moves.
     // It settles in one or two rounds; the limit is only a backstop.
     for _ in 0..32 {
         if edges.is_empty() {
             break;
         }
+        hits.clear();
+        crossings.clear();
         let grid = Buckets::new(&edges);
+        // Every pair near each other: an end of one on the other, or a
+        // crossing between them.
         for cell in 0..grid.nx * grid.ny {
             let list = grid.get(cell);
-            for (k, &i) in list.iter().enumerate() {
-                let e = &edges[i as usize];
-                for &j in &list[k + 1..] {
-                    let f = &edges[j as usize];
-                    // Neighbours, or apart in x or y: cannot cross.
-                    if (!e.moved && !f.moved)
-                        || e.a == f.a
-                        || e.a == f.b
-                        || e.b == f.a
-                        || e.b == f.b
-                        || e.b.0 <= f.a.0
-                        || f.b.0 <= e.a.0
-                        || e.a.1.max(e.b.1) < f.a.1.min(f.b.1)
-                        || f.a.1.max(f.b.1) < e.a.1.min(e.b.1)
-                    {
+            for (k, e) in list.iter().enumerate() {
+                for f in &list[k + 1..] {
+                    if (!e.moved && !f.moved) || e.max.0 < f.min.0 || f.max.0 < e.min.0 || e.max.1 < f.min.1 || f.max.1 < e.min.1 {
                         continue;
                     }
-                    if let Some(p) = crossing(e, f) {
-                        hot.push(p);
+                    let (ea, eb) = (edges[e.edge as usize].a, edges[e.edge as usize].b);
+                    let (fa, fb) = (edges[f.edge as usize].a, edges[f.edge as usize].b);
+                    touch(e, &edges, fa, &mut hits);
+                    touch(e, &edges, fb, &mut hits);
+                    touch(f, &edges, ea, &mut hits);
+                    touch(f, &edges, eb, &mut hits);
+                    if ea != fa && ea != fb && eb != fa && eb != fb {
+                        if let Some(p) = crossing(&edges[e.edge as usize], &edges[f.edge as usize]) {
+                            crossings.push(p);
+                        }
                     }
                 }
             }
         }
-        // Sort the points into the buckets, dropping repeats.
-        let cells = grid.nx * grid.ny;
-        let mut first = vec![0u32; cells + 1];
-        for &p in &hot {
-            first[grid.cell_of(p) + 1] += 1;
-        }
-        for i in 0..cells {
-            first[i + 1] += first[i];
-        }
-        let mut pixels: Vec<P> = vec![(0, 0); hot.len()];
-        let mut at = first.clone();
-        for &p in &hot {
-            let c = grid.cell_of(p);
-            pixels[at[c] as usize] = p;
-            at[c] += 1;
-        }
-        hot.clear();
-        for c in 0..cells {
-            let bucket = &mut pixels[first[c] as usize..first[c + 1] as usize];
-            bucket.sort_unstable();
-            first[c] = hot.len() as u32;
-            for (i, &p) in bucket.iter().enumerate() {
-                if i == 0 || p != bucket[i - 1] {
-                    hot.push(p);
-                }
+        // Every edge through the cell of a crossing bends to it too.
+        crossings.sort_unstable();
+        crossings.dedup();
+        for &p in &crossings {
+            for e in grid.get(grid.row(p.1) * grid.nx + grid.col(p.0)) {
+                touch(e, &edges, p, &mut hits);
             }
         }
-        first[cells] = hot.len() as u32;
-        let mut out: Vec<Edge> = Vec::with_capacity(edges.len() + 16);
+        if hits.is_empty() {
+            break;
+        }
+        hits.sort_unstable();
+        hits.dedup();
+        let mut out: Vec<Edge> = Vec::with_capacity(edges.len() + hits.len());
         let mut found: Vec<P> = Vec::new();
         let mut moved = false;
-        for e in &edges {
+        let mut next = 0;
+        for (i, e) in edges.iter().enumerate() {
             found.clear();
-            let (low, high) = (e.a.1.min(e.b.1), e.a.1.max(e.b.1));
-            grid.cells(e, |c| {
-                for &p in &hot[first[c] as usize..first[c + 1] as usize] {
-                    // Outside the edge's box first: the cheap test.
-                    if p.0 >= e.a.0 && p.0 <= e.b.0 && p.1 >= low && p.1 <= high && p != e.a && p != e.b && passes(e, p) {
-                        found.push(p);
-                    }
-                }
-            });
+            while next < hits.len() && hits[next].0 == i as u32 {
+                found.push(hits[next].1);
+                next += 1;
+            }
             if found.is_empty() {
                 out.push(Edge { moved: false, ..*e });
                 continue;
             }
             let d = sub(e.b, e.a);
             found.sort_unstable_by_key(|&p| (dot(sub(p, e.a), d), cross(d, sub(p, e.a)), p));
-            found.dedup();
             let mut from = e.a;
             for &to in found.iter().chain(std::iter::once(&e.b)) {
                 let bent = orient(e.a, e.b, from) != 0 || orient(e.a, e.b, to) != 0;
