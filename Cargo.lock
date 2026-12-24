@@ -367,7 +367,6 @@ dependencies = [
  "quick-xml 0.42.0",
  "rayon",
  "serde",
- "thiserror 2.0.21",
  "toml",
  "zip",
 ]

@@ -14,14 +14,39 @@ const MAX_3MF_XML: u64 = 1 << 30;
 const MAX_3MF_OBJECTS: usize = 100_000;
 const MAX_3MF_TRIANGLES: usize = 20_000_000;
 
-#[derive(Debug, thiserror::Error)]
+/// Why a model or project couldn't be read or written.
+#[derive(Debug)]
 pub enum MeshError {
-    #[error("io error: {0}")]
-    Io(#[from] std::io::Error),
-    #[error("invalid file: {0}")]
+    Io(std::io::Error),
     Invalid(String),
-    #[error("unsupported file type: {0}")]
     Unsupported(String),
+}
+
+impl std::fmt::Display for MeshError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            MeshError::Io(e) => write!(f, "io error: {e}"),
+            MeshError::Invalid(why) => write!(f, "invalid file: {why}"),
+            MeshError::Unsupported(what) => write!(f, "unsupported file type: {what}"),
+        }
+    }
+}
+
+impl std::error::Error for MeshError {
+    /// The operating system's error stays reachable behind an [`MeshError::Io`].
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            MeshError::Io(e) => Some(e),
+            MeshError::Invalid(_) | MeshError::Unsupported(_) => None,
+        }
+    }
+}
+
+/// Lets `?` turn a failed read or write into a [`MeshError`].
+impl From<std::io::Error> for MeshError {
+    fn from(e: std::io::Error) -> Self {
+        MeshError::Io(e)
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -707,6 +732,24 @@ pub(crate) fn read_capped(f: &mut impl Read, left: &mut u64, out: &mut String) -
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn errors_say_what_went_wrong() {
+        use std::error::Error;
+        let read = || -> Result<(), MeshError> {
+            Err(std::io::Error::new(std::io::ErrorKind::NotFound, "no such file"))?;
+            Ok(())
+        };
+        let io = read().unwrap_err();
+        assert_eq!(io.to_string(), "io error: no such file");
+        assert_eq!(io.source().map(|e| e.to_string()).as_deref(), Some("no such file"));
+        let bad = MeshError::Invalid("no faces".into());
+        assert_eq!(bad.to_string(), "invalid file: no faces");
+        assert!(bad.source().is_none());
+        let kind = MeshError::Unsupported("step".into());
+        assert_eq!(kind.to_string(), "unsupported file type: step");
+        assert!(kind.source().is_none());
+    }
+
     use super::*;
 
     /// A binary STL of `m`, with `count` written in the header.
