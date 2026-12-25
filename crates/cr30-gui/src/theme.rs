@@ -53,6 +53,9 @@ pub fn install(ctx: &egui::Context) {
     fonts.families.insert(semibold(), sbf);
     ctx.set_fonts(fonts);
 
+    // The app is dark only. Left to follow the system, a Windows PC in light
+    // mode gets egui's light style (white dialogs with white headings).
+    ctx.set_theme(egui::Theme::Dark);
     let mut style = (*ctx.global_style()).clone();
     style.text_styles = [
         (TextStyle::Small, FontId::new(11.5, FontFamily::Proportional)),

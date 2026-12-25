@@ -1,7 +1,7 @@
 //! Mesh repair, splitting into parts, and cutting with a plane.
 
 use crate::mesh::{Aabb, Mesh};
-use spade::{ConstrainedDelaunayTriangulation, Point2, Triangulation};
+use crate::delaunay::Triangulation;
 use crate::geom::HashMap;
 use rayon::prelude::*;
 use std::collections::VecDeque;
@@ -452,64 +452,25 @@ impl Mesh {
         };
         let mut cap: Vec<[u32; 3]> = Vec::new();
         if !segs.is_empty() {
-            let mut cdt: ConstrainedDelaunayTriangulation<Point2<f64>> = ConstrainedDelaunayTriangulation::new();
-            let mut handle_of: HashMap<u32, spade::handles::FixedVertexHandle> = HashMap::default();
-            let mut vert_of: HashMap<spade::handles::FixedVertexHandle, u32> = HashMap::default();
-            for &(a, b) in &segs {
-                for i in [a, b] {
-                    if handle_of.contains_key(&i) {
-                        continue;
-                    }
-                    let p = verts[i as usize];
-                    if let Ok(h) = cdt.insert(Point2::new(p[u], p[v])) {
-                        handle_of.insert(i, h);
-                        vert_of.entry(h).or_insert(i);
-                    }
-                }
+            // Number the points on the cut, then triangulate them flat.
+            let mut local: HashMap<u32, u32> = HashMap::default();
+            let mut ids: Vec<u32> = Vec::new();
+            let mut flat: Vec<[f64; 2]> = Vec::new();
+            for i in segs.iter().flat_map(|&(a, b)| [a, b]) {
+                local.entry(i).or_insert_with(|| {
+                    ids.push(i);
+                    flat.push([verts[i as usize][u], verts[i as usize][v]]);
+                    ids.len() as u32 - 1
+                });
             }
-            for &(a, b) in &segs {
-                if let (Some(&ha), Some(&hb)) = (handle_of.get(&a), handle_of.get(&b)) {
-                    if ha != hb {
-                        cdt.try_add_constraint(ha, hb);
-                    }
+            if let Some(mut tri) = Triangulation::new(&flat) {
+                for &(a, b) in &segs {
+                    tri.constrain(local[&a], local[&b]);
                 }
-            }
-            // Inside/outside by flood fill: start from the faces on the hull
-            // (outside) and flip each time a cut segment is crossed. Exact,
-            // unlike a point-in-polygon test, which misjudges the slivers that
-            // nearly collinear cut points make.
-            let mut state: HashMap<spade::handles::FixedFaceHandle<spade::handles::InnerTag>, bool> = HashMap::default();
-            let mut queue: std::collections::VecDeque<(spade::handles::FixedFaceHandle<spade::handles::InnerTag>, bool)> = Default::default();
-            for f in cdt.inner_faces() {
-                for e in f.adjacent_edges() {
-                    if e.rev().face().is_outer() {
-                        let inside = e.as_undirected().is_constraint_edge();
-                        queue.push_back((f.fix(), inside));
-                    }
-                }
-            }
-            while let Some((f, inside)) = queue.pop_front() {
-                if state.contains_key(&f) {
-                    continue;
-                }
-                state.insert(f, inside);
-                for e in cdt.face(f).adjacent_edges() {
-                    if let Some(g) = e.rev().face().as_inner() {
-                        if !state.contains_key(&g.fix()) {
-                            let flip = e.as_undirected().is_constraint_edge();
-                            queue.push_back((g.fix(), inside != flip));
-                        }
-                    }
-                }
-            }
-            for f in cdt.inner_faces() {
-                if !state.get(&f.fix()).copied().unwrap_or(false) {
-                    continue;
-                }
-                let ids: Vec<u32> = f.vertices().iter().filter_map(|h| vert_of.get(&h.fix()).copied()).collect();
-                if ids.len() == 3 {
-                    cap.push([ids[0], ids[1], ids[2]]);
-                }
+                // Counting cut segments in from the outside is exact, unlike a
+                // point-in-polygon test, which misjudges the slivers that nearly
+                // collinear cut points make.
+                cap = tri.inside().into_iter().map(|t| t.map(|k| ids[k as usize])).collect();
             }
         }
         // The cap of the lower part faces +axis, the upper part's faces -axis.

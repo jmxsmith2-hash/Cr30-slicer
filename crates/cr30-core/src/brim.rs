@@ -11,7 +11,6 @@ use crate::mesh::Mesh;
 use crate::paths::{ExtrusionPath, Role};
 use crate::settings::{BrimType, ProcessSettings};
 use crate::slice::LayerPlan;
-use i_overlay::core::fill_rule::FillRule;
 
 /// What the part touches the belt with: its downward faces lying on the belt.
 pub fn footprint(mesh: &Mesh) -> Shapes {
@@ -35,7 +34,7 @@ pub fn footprint(mesh: &Mesh) -> Shapes {
         return Vec::new();
     }
     // Close hairline cracks between triangles.
-    geom::opening(&geom::offset(&geom::from_contours(&tris, FillRule::NonZero), 0.01), 0.01)
+    geom::opening(&geom::offset(&geom::from_contours(&tris), 0.01), 0.01)
 }
 
 /// Brim area on the belt for all footprints together.
@@ -65,7 +64,7 @@ pub fn region(footprints: &[Shapes], p: &ProcessSettings) -> Shapes {
                     discs.push(circle(q, r, 32));
                 }
             }
-            let ears = geom::from_contours(&discs, FillRule::NonZero);
+            let ears = geom::from_contours(&discs);
             geom::difference(&ears, &keep_off)
         }
     }

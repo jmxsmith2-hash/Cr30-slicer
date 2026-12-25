@@ -7,14 +7,46 @@ use crate::geom::HashMap;
 use std::io::{Cursor, Read};
 use std::path::Path;
 
-#[derive(Debug, thiserror::Error)]
+/// A 3MF is a zip, so a small file can unpack to far more than memory holds:
+/// these are well past any real model.
+const MAX_3MF_XML: u64 = 1 << 30;
+/// Objects placed, counting every component of every component.
+const MAX_3MF_OBJECTS: usize = 100_000;
+const MAX_3MF_TRIANGLES: usize = 20_000_000;
+
+/// Why a model or project couldn't be read or written.
+#[derive(Debug)]
 pub enum MeshError {
-    #[error("io error: {0}")]
-    Io(#[from] std::io::Error),
-    #[error("invalid file: {0}")]
+    Io(std::io::Error),
     Invalid(String),
-    #[error("unsupported file type: {0}")]
     Unsupported(String),
+}
+
+impl std::fmt::Display for MeshError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            MeshError::Io(e) => write!(f, "io error: {e}"),
+            MeshError::Invalid(why) => write!(f, "invalid file: {why}"),
+            MeshError::Unsupported(what) => write!(f, "unsupported file type: {what}"),
+        }
+    }
+}
+
+impl std::error::Error for MeshError {
+    /// The operating system's error stays reachable behind an [`MeshError::Io`].
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            MeshError::Io(e) => Some(e),
+            MeshError::Invalid(_) | MeshError::Unsupported(_) => None,
+        }
+    }
+}
+
+/// Lets `?` turn a failed read or write into a [`MeshError`].
+impl From<std::io::Error> for MeshError {
+    fn from(e: std::io::Error) -> Self {
+        MeshError::Io(e)
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -225,12 +257,13 @@ impl Mesh {
         let mut zip = zip::ZipArchive::new(Cursor::new(data))
             .map_err(|e| MeshError::Invalid(format!("3MF zip: {e}")))?;
         let mut models: HashMap<String, String> = HashMap::default();
+        let mut left = MAX_3MF_XML;
         for i in 0..zip.len() {
             let mut f = zip.by_index(i).map_err(|e| MeshError::Invalid(e.to_string()))?;
             let name = f.name().map(|n| n.to_string()).unwrap_or_default();
             if name.to_ascii_lowercase().ends_with(".model") {
                 let mut s = String::new();
-                f.read_to_string(&mut s)?;
+                read_capped(&mut f, &mut left, &mut s)?;
                 models.insert(format!("/{}", name.trim_start_matches('/')), s);
             }
         }
@@ -246,9 +279,10 @@ impl Mesh {
         }
         let main = &parsed[&main_key];
         let mut out = Vec::new();
+        let mut budget = (MAX_3MF_OBJECTS, MAX_3MF_TRIANGLES);
         for (k, (id, tf)) in main.build.iter().enumerate() {
             let mut tris = Vec::new();
-            emit_object(&parsed, &main_key, *id, tf, &mut tris, 0);
+            emit_object(&parsed, &main_key, *id, tf, &mut tris, 0, &mut budget)?;
             if tris.is_empty() {
                 continue;
             }
@@ -663,12 +697,16 @@ fn emit_object(
     tf: &[[f64; 4]; 3],
     out: &mut Vec<[[f64; 3]; 3]>,
     depth: usize,
-) {
+    budget: &mut (usize, usize),
+) -> Result<(), MeshError> {
     if depth > 16 {
-        return;
+        return Ok(());
     }
-    let Some(model) = models.get(key) else { return };
-    let Some(obj) = model.objects.get(&id) else { return };
+    let Some(model) = models.get(key) else { return Ok(()) };
+    let Some(obj) = model.objects.get(&id) else { return Ok(()) };
+    let too_big = || MeshError::Invalid("the 3MF places far more objects or triangles than a real model".into());
+    budget.0 = budget.0.checked_sub(1).ok_or_else(too_big)?;
+    budget.1 = budget.1.checked_sub(obj.triangles.len()).ok_or_else(too_big)?;
     let s = model.unit_scale;
     for t in &obj.triangles {
         let get = |i: u32| obj.vertices.get(i as usize).copied();
@@ -680,12 +718,38 @@ fn emit_object(
     for (path, cid, ctf) in &obj.components {
         let k = path.clone().unwrap_or_else(|| key.to_string());
         let combined = compose(tf, ctf);
-        emit_object(models, &k, *cid, &combined, out, depth + 1);
+        emit_object(models, &k, *cid, &combined, out, depth + 1, budget)?;
     }
+    Ok(())
+}
+
+/// Read a zip entry as text, taking it from what is `left` to unpack.
+pub(crate) fn read_capped(f: &mut impl Read, left: &mut u64, out: &mut String) -> Result<(), MeshError> {
+    let n = f.take(*left + 1).read_to_string(out)? as u64;
+    *left = left.checked_sub(n).ok_or_else(|| MeshError::Invalid("the 3MF unpacks to far more than a real model".into()))?;
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn errors_say_what_went_wrong() {
+        use std::error::Error;
+        let read = || -> Result<(), MeshError> {
+            Err(std::io::Error::new(std::io::ErrorKind::NotFound, "no such file"))?;
+            Ok(())
+        };
+        let io = read().unwrap_err();
+        assert_eq!(io.to_string(), "io error: no such file");
+        assert_eq!(io.source().map(|e| e.to_string()).as_deref(), Some("no such file"));
+        let bad = MeshError::Invalid("no faces".into());
+        assert_eq!(bad.to_string(), "invalid file: no faces");
+        assert!(bad.source().is_none());
+        let kind = MeshError::Unsupported("step".into());
+        assert_eq!(kind.to_string(), "unsupported file type: step");
+        assert!(kind.source().is_none());
+    }
+
     use super::*;
 
     /// A binary STL of `m`, with `count` written in the header.

@@ -72,6 +72,26 @@ pub struct BeltChange {
     pub label: String,
 }
 
+/// Changes along the belt come from calibration prints, but a project file can
+/// carry them too: each value must be one a calibration could ask for.
+fn check_changes(changes: &[BeltChange], s: &Settings) -> Result<(), String> {
+    // A temperature tower goes 15 °C above the material's temperature.
+    let hot = if s.printer.firmware == crate::settings::Firmware::Marlin { 260.0 } else { 250.0 } + 15.0;
+    let within = |v: Option<f64>, lo: f64, hi: f64| v.is_none_or(|v| v >= lo && v <= hi);
+    let ok = changes.iter().all(|c| {
+        c.at.is_finite()
+            && within(c.nozzle_temp, 0.0, hot)
+            && within(c.pressure_advance, 0.0, 2.0)
+            && within(c.retract_length, 0.0, 20.0)
+            && within(c.fan, 0.0, 100.0)
+    });
+    if ok {
+        Ok(())
+    } else {
+        Err("A change along the belt (from the project file) asks for a value this printer can't use.".into())
+    }
+}
+
 /// One object on the belt, already placed in world coordinates.
 #[derive(Clone, Debug, Default)]
 pub struct PlateObject {
@@ -326,6 +346,7 @@ pub fn slice_plate(plate: &Plate, s: &Settings, progress: Progress) -> Result<Sl
     if !bad.is_empty() {
         return Err(settings_error(&bad));
     }
+    check_changes(&plate.changes, s)?;
     for o in &plate.objects {
         let bad = s.with_overrides(&o.overrides).problems();
         if !bad.is_empty() {

@@ -315,6 +315,9 @@ cr30-slice model.3mf -c my-profile.toml
 | `crates/cr30-cli` | `cr30-slice` command-line tool |
 | `profiles/` | Ready-made TOML profiles |
 
+The slicing geometry (polygon booleans, offsets, triangulation) is written for this
+project; see [GEOMETRY.md](GEOMETRY.md).
+
 `cargo test -p cr30-core` runs the engine tests. To test uploads against a real Sonic Pad,
 run `CR30_MOONRAKER=<ip> cargo test -p cr30-gui -- --ignored` (this uploads a tiny test
 file and starts printing it, so only run it with the printer idle).

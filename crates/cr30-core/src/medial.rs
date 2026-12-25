@@ -9,21 +9,24 @@
 //! two neighbouring samples on the same contour (corner spurs) are pruned.
 
 use crate::geom::{dist, EdgeGrid, Point, Shapes};
-use spade::{DelaunayTriangulation, HasPosition, Point2, Triangulation};
+use crate::delaunay::Triangulation;
 use crate::geom::HashMap;
 
 #[derive(Clone, Copy)]
 struct Sample {
-    p: Point2<f64>,
+    p: Point,
     contour: u32,
     arc: f64,
 }
 
-impl HasPosition for Sample {
-    type Scalar = f64;
-    fn position(&self) -> Point2<f64> {
-        self.p
-    }
+/// Centre of the circle through three points, and its radius.
+fn circumcircle(a: Point, b: Point, c: Point) -> Option<(Point, f64)> {
+    // Worked out from `a`, which keeps the precision.
+    let (bx, by, cx, cy) = (b[0] - a[0], b[1] - a[1], c[0] - a[0], c[1] - a[1]);
+    let d = 2.0 * (bx * cy - by * cx);
+    let (bl, cl) = (bx * bx + by * by, cx * cx + cy * cy);
+    let (x, y) = ((cy * bl - by * cl) / d, (bx * cl - cx * bl) / d);
+    (x.is_finite() && y.is_finite()).then(|| ([a[0] + x, a[1] + y], x.hypot(y)))
 }
 
 /// A centre line with the local thickness (full width) at every point.
@@ -52,7 +55,7 @@ pub fn medial_axis(region: &Shapes, sample: f64) -> Vec<MedialLine> {
             for j in 0..k {
                 let t = j as f64 / k as f64;
                 samples.push(Sample {
-                    p: Point2::new(a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t),
+                    p: [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t],
                     contour: cid,
                     arc: arc + l * t,
                 });
@@ -65,49 +68,47 @@ pub fn medial_axis(region: &Shapes, sample: f64) -> Vec<MedialLine> {
     if samples.len() < 3 {
         return Vec::new();
     }
-    let Ok(tri) = DelaunayTriangulation::<Sample>::bulk_load(samples) else {
+    let points: Vec<Point> = samples.iter().map(|s| s.p).collect();
+    let Some(tri) = Triangulation::new(&points) else {
         return Vec::new();
     };
+    let (faces, near) = tri.faces();
     let grid = EdgeGrid::new(region, (sample * 8.0).max(0.5));
 
     // Circumcentres of interior faces.
     let mut centre: HashMap<usize, (Point, f64)> = HashMap::default();
-    for f in tri.inner_faces() {
-        let c = f.circumcenter();
-        let c = [c.x, c.y];
-        if !grid.contains(c) {
-            continue;
+    for (i, f) in faces.iter().enumerate() {
+        let [a, b, c] = f.map(|v| points[v as usize]);
+        let Some((c, r)) = circumcircle(a, b, c) else { continue };
+        if grid.contains(c) {
+            centre.insert(i, (c, r));
         }
-        let v = f.vertices()[0].position();
-        let r = dist(c, [v.x, v.y]);
-        centre.insert(f.fix().index(), (c, r));
     }
 
     // Keep Voronoi edges between interior faces whose generating samples are
     // far apart along the boundary (true medial axis, not a corner spur).
     let mut adj: HashMap<usize, Vec<usize>> = HashMap::default();
-    for e in tri.undirected_edges() {
-        let h0 = e.as_directed();
-        let h1 = h0.rev();
-        let (Some(f0), Some(f1)) = (h0.face().as_inner(), h1.face().as_inner()) else { continue };
-        let (i0, i1) = (f0.fix().index(), f1.fix().index());
-        if !centre.contains_key(&i0) || !centre.contains_key(&i1) {
-            continue;
-        }
-        let [va, vb] = e.vertices();
-        let (a, b) = (va.data(), vb.data());
-        let chord = dist([a.p.x, a.p.y], [b.p.x, b.p.y]);
-        let keep = if a.contour != b.contour {
-            true
-        } else {
-            let l = contour_len[a.contour as usize];
-            let d = (a.arc - b.arc).abs();
-            let along = d.min(l - d);
-            along > 2.2 * chord.max(sample)
-        };
-        if keep {
-            adj.entry(i0).or_default().push(i1);
-            adj.entry(i1).or_default().push(i0);
+    for (i0, f) in faces.iter().enumerate() {
+        for k in 0..3 {
+            // Each shared edge once, between two faces with centres inside.
+            let Some(i1) = near[i0][k].map(|n| n as usize).filter(|&i1| i1 > i0) else { continue };
+            if !centre.contains_key(&i0) || !centre.contains_key(&i1) {
+                continue;
+            }
+            let (a, b) = (samples[f[(k + 1) % 3] as usize], samples[f[(k + 2) % 3] as usize]);
+            let chord = dist(a.p, b.p);
+            let keep = if a.contour != b.contour {
+                true
+            } else {
+                let l = contour_len[a.contour as usize];
+                let d = (a.arc - b.arc).abs();
+                let along = d.min(l - d);
+                along > 2.2 * chord.max(sample)
+            };
+            if keep {
+                adj.entry(i0).or_default().push(i1);
+                adj.entry(i1).or_default().push(i0);
+            }
         }
     }
 

@@ -471,13 +471,12 @@ impl App {
                 match r {
                     Ok(proj) => {
                         let placed = proj.settings.is_some() && self.objects.is_empty();
-                        if let Some(s) = proj.settings {
+                        if let Some(mut s) = proj.settings {
                             if self.objects.is_empty() {
-                                let host = self.settings.printer.moonraker_host.clone();
-                                self.settings = s;
-                                if self.settings.printer.moonraker_host.is_empty() {
-                                    self.settings.printer.moonraker_host = host;
+                                if s.keep_machine(&self.settings.printer, true) {
+                                    self.toast("Kept your printer's start and end G-code, not the project's", Tone::Warn);
                                 }
+                                self.settings = s;
                                 self.project_path = Some(p.clone());
                             }
                         }
