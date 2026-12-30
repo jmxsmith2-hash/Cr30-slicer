@@ -4,6 +4,7 @@
 //! travel away from the nozzle), Z up from the belt surface.
 
 use crate::geom::HashMap;
+use crate::xml;
 use std::io::{Cursor, Read};
 use std::path::Path;
 
@@ -614,39 +615,27 @@ fn parse_transform(s: &str) -> [[f64; 4]; 3] {
     ]
 }
 
-fn parse_3mf_model(xml: &str) -> Result<ThreeMfModel, MeshError> {
-    use quick_xml::events::Event;
-    let mut reader = quick_xml::Reader::from_str(xml);
+fn parse_3mf_model(text: &str) -> Result<ThreeMfModel, MeshError> {
+    let mut reader = xml::Reader::new(text);
     let mut model = ThreeMfModel { unit_scale: 1.0, ..Default::default() };
     let mut cur: Option<(u32, ThreeMfObject)> = None;
-    loop {
-        let ev = reader.read_event().map_err(|e| MeshError::Invalid(format!("3MF xml: {e}")))?;
-        let (e, is_end_tag) = match &ev {
-            Event::Start(e) => (Some(e.clone()), false),
-            Event::Empty(e) => (Some(e.clone()), false),
-            Event::End(e) => {
-                if e.local_name().as_ref() == "object" {
+    while let Some(tag) = reader.next().map_err(|e| MeshError::Invalid(format!("3MF xml: {e}")))? {
+        let (element, attributes) = match tag {
+            xml::Tag::Open { name, attributes, .. } => (xml::local(name), attributes),
+            xml::Tag::Close { name } => {
+                if xml::local(name) == "object" {
                     if let Some((id, o)) = cur.take() {
                         model.objects.insert(id, o);
                     }
                 }
-                (None, true)
+                continue;
             }
-            Event::Eof => break,
-            _ => (None, false),
         };
-        let _ = is_end_tag;
-        let Some(e) = e else { continue };
-        let mut attrs: HashMap<String, String> = HashMap::default();
-        for a in e.attributes().flatten() {
-            let key = a.key.local_name().as_ref().to_string();
-            let val = a.value.as_ref().to_string();
-            attrs.insert(key, val);
-        }
+        let attrs: HashMap<&str, &str> = xml::attributes(attributes).map(|(k, v)| (xml::local(k), v)).collect();
         let num = |k: &str| attrs.get(k).and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
-        match e.local_name().as_ref() {
+        match element {
             "model" => {
-                model.unit_scale = match attrs.get("unit").map(|s| s.as_str()) {
+                model.unit_scale = match attrs.get("unit").copied() {
                     Some("micron") => 0.001,
                     Some("centimeter") => 10.0,
                     Some("inch") => 25.4,
@@ -673,7 +662,7 @@ fn parse_3mf_model(xml: &str) -> Result<ThreeMfModel, MeshError> {
             "component" => {
                 if let Some((_, o)) = cur.as_mut() {
                     let tf = attrs.get("transform").map(|s| parse_transform(s)).unwrap_or(IDENTITY);
-                    o.components.push((attrs.get("path").cloned(), num("objectid") as u32, tf));
+                    o.components.push((attrs.get("path").map(|p| p.to_string()), num("objectid") as u32, tf));
                 }
             }
             "item" => {
