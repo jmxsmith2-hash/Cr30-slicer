@@ -339,7 +339,6 @@ dependencies = [
  "cr30-core",
  "eframe",
  "egui_glow",
- "image",
  "rfd",
 ]
 
@@ -962,8 +961,6 @@ dependencies = [
  "num-traits",
  "png",
  "tiff",
- "zune-core",
- "zune-jpeg",
 ]
 
 [[package]]

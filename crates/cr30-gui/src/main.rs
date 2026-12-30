@@ -8,6 +8,7 @@ mod device;
 mod http;
 mod json;
 mod monitor;
+mod picture;
 mod prepare;
 mod scene;
 mod theme;

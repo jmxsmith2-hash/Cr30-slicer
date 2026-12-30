@@ -4,6 +4,7 @@
 
 use crate::json::{self, Value};
 use crate::http;
+use crate::picture;
 use crate::upload::{base_url, read_reply, REPLY_LIMIT};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -280,8 +281,8 @@ fn fetch_image(url: &str) -> Result<(usize, usize, Vec<u8>), String> {
     if !resp.ok() {
         return Err(format!("webcam: HTTP {} from {url}", resp.status));
     }
-    let img = image::load_from_memory(&resp.body).map_err(|e| format!("webcam image: {e}"))?.to_rgba8();
-    Ok((img.width() as usize, img.height() as usize, img.into_raw()))
+    let p = picture::decode(&resp.body).map_err(|e| format!("webcam image: {e}"))?;
+    Ok((p.width, p.height, p.rgba))
 }
 
 #[cfg(test)]

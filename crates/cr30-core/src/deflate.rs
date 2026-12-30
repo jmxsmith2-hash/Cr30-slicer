@@ -180,7 +180,7 @@ fn dynamic_tables(b: &mut Bits) -> Result<(Table, Table), &'static str> {
 }
 
 /// Decompress `data`, refusing to produce more than `limit` bytes.
-pub(crate) fn inflate(data: &[u8], limit: usize) -> Result<Vec<u8>, &'static str> {
+pub fn inflate(data: &[u8], limit: usize) -> Result<Vec<u8>, &'static str> {
     const TOO_BIG: &str = "unpacks to more than is allowed";
     let mut b = Bits { data, at: 0, held: 0, count: 0 };
     let mut out: Vec<u8> = Vec::with_capacity(data.len().saturating_mul(3).min(limit).min(64 << 20));
