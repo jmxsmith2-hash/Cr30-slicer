@@ -9,7 +9,7 @@ use crate::pipeline::{BeltChange, Plate, PlateObject};
 use crate::settings::{ObjectOverrides, Settings};
 use serde::{Deserialize, Serialize};
 use std::fmt::Write as _;
-use std::io::{Cursor, Write};
+use crate::zip::{Archive, Writer};
 
 const PROJECT_FILE: &str = "Metadata/cr30_project.toml";
 const MAX_PROJECT_TEXT: u64 = 256 << 20;
@@ -97,27 +97,21 @@ fn model_xml(plate: &Plate) -> String {
 
 /// Write the plate and settings as a 3MF project.
 pub fn save_3mf(plate: &Plate, settings: &Settings) -> Result<Vec<u8>, MeshError> {
-    let mut buf = Cursor::new(Vec::new());
-    {
-        let mut zip = zip::ZipWriter::new(&mut buf);
-        let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
-        let io = |e: zip::result::ZipError| MeshError::Invalid(format!("3MF zip: {e}"));
-        zip.start_file("[Content_Types].xml", opts).map_err(io)?;
-        zip.write_all(br#"<?xml version="1.0" encoding="UTF-8"?>
+    let io = |e: String| MeshError::Invalid(format!("3MF zip: {e}"));
+        let mut zip = Writer::default();
+        zip.add("[Content_Types].xml", br#"<?xml version="1.0" encoding="UTF-8"?>
 <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
  <Default Extension="model" ContentType="application/vnd.ms-package.3dmanufacturing-3dmodel+xml"/>
  <Default Extension="toml" ContentType="text/plain"/>
 </Types>
-"#)?;
-        zip.start_file("_rels/.rels", opts).map_err(io)?;
-        zip.write_all(br#"<?xml version="1.0" encoding="UTF-8"?>
+"#).map_err(io)?;
+        zip.add("_rels/.rels", br#"<?xml version="1.0" encoding="UTF-8"?>
 <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
  <Relationship Target="/3D/3dmodel.model" Id="rel0" Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"/>
 </Relationships>
-"#)?;
-        zip.start_file("3D/3dmodel.model", opts).map_err(io)?;
-        zip.write_all(model_xml(plate).as_bytes())?;
+"#).map_err(io)?;
+        zip.add("3D/3dmodel.model", model_xml(plate).as_bytes()).map_err(io)?;
         let proj = ProjectFile {
             version: 1,
             settings: settings.clone(),
@@ -133,11 +127,8 @@ pub fn save_3mf(plate: &Plate, settings: &Settings) -> Result<Vec<u8>, MeshError
             changes: plate.changes.clone(),
         };
         let text = toml::to_string_pretty(&proj).map_err(|e| MeshError::Invalid(e.to_string()))?;
-        zip.start_file(PROJECT_FILE, opts).map_err(io)?;
-        zip.write_all(text.as_bytes())?;
-        zip.finish().map_err(io)?;
-    }
-    Ok(buf.into_inner())
+        zip.add(PROJECT_FILE, text.as_bytes()).map_err(io)?;
+    zip.finish().map_err(io)
 }
 
 /// A loaded 3MF. `settings` and exact placement are present when the file
@@ -150,10 +141,9 @@ pub struct LoadedProject {
 pub fn load_3mf(data: &[u8]) -> Result<LoadedProject, MeshError> {
     let objs = Mesh::objects_from_3mf_bytes(data)?;
     let mut proj: Option<ProjectFile> = None;
-    if let Ok(mut zip) = zip::ZipArchive::new(Cursor::new(data)) {
-        if let Ok(mut f) = zip.by_name(PROJECT_FILE) {
-            let mut text = String::new();
-            if crate::mesh::read_capped(&mut f, &mut { MAX_PROJECT_TEXT }, &mut text).is_ok() {
+    if let Ok(zip) = Archive::open(data) {
+        if let Some(entry) = zip.find(PROJECT_FILE) {
+            if let Ok(text) = crate::mesh::read_text(&zip, entry, &mut { MAX_PROJECT_TEXT }) {
                 proj = toml::from_str::<ProjectFile>(&text).ok();
                 if let Some(p) = proj.as_mut() {
                     p.settings.migrate();

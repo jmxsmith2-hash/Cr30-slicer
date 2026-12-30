@@ -8,4 +8,3 @@ license.workspace = true
 rayon = "1.12"
 serde = { version = "1", features = ["derive"] }
 toml = "1.2"
-zip = { version = "9", default-features = false, features = ["deflate"] }

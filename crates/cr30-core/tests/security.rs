@@ -4,7 +4,6 @@
 use cr30_core::pipeline::{self, BeltChange, Plate};
 use cr30_core::settings::Settings;
 use cr30_core::{project, Mesh};
-use std::io::{Cursor, Write};
 
 fn plate() -> Plate {
     let mut m = Mesh::cube([10.0, 10.0, 10.0]);
@@ -59,12 +58,9 @@ fn a_shared_project_does_not_bring_its_own_commands_or_address() {
 }
 
 fn threemf(model: &str) -> Vec<u8> {
-    let mut buf = Cursor::new(Vec::new());
-    let mut zip = zip::ZipWriter::new(&mut buf);
-    zip.start_file("3D/3dmodel.model", zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated)).unwrap();
-    zip.write_all(model.as_bytes()).unwrap();
-    zip.finish().unwrap();
-    buf.into_inner()
+    let mut zip = cr30_core::zip::Writer::default();
+    zip.add("3D/3dmodel.model", model.as_bytes()).unwrap();
+    zip.finish().unwrap()
 }
 
 #[test]

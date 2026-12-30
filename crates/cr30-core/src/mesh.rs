@@ -5,7 +5,7 @@
 
 use crate::geom::HashMap;
 use crate::xml;
-use std::io::{Cursor, Read};
+use crate::zip::{Archive, Entry};
 use std::path::Path;
 
 /// A 3MF is a zip, so a small file can unpack to far more than memory holds:
@@ -255,17 +255,13 @@ impl Mesh {
 
     /// Load every build item of a 3MF file as its own named mesh.
     pub fn objects_from_3mf_bytes(data: &[u8]) -> Result<Vec<(String, Mesh)>, MeshError> {
-        let mut zip = zip::ZipArchive::new(Cursor::new(data))
-            .map_err(|e| MeshError::Invalid(format!("3MF zip: {e}")))?;
+        let zip = Archive::open(data).map_err(|e| MeshError::Invalid(format!("3MF zip: {e}")))?;
         let mut models: HashMap<String, String> = HashMap::default();
         let mut left = MAX_3MF_XML;
-        for i in 0..zip.len() {
-            let mut f = zip.by_index(i).map_err(|e| MeshError::Invalid(e.to_string()))?;
-            let name = f.name().map(|n| n.to_string()).unwrap_or_default();
-            if name.to_ascii_lowercase().ends_with(".model") {
-                let mut s = String::new();
-                read_capped(&mut f, &mut left, &mut s)?;
-                models.insert(format!("/{}", name.trim_start_matches('/')), s);
+        for entry in &zip.entries {
+            if entry.name.to_ascii_lowercase().ends_with(".model") {
+                let text = read_text(&zip, entry, &mut left)?;
+                models.insert(format!("/{}", entry.name.trim_start_matches('/')), text);
             }
         }
         let main_key = models
@@ -713,10 +709,14 @@ fn emit_object(
 }
 
 /// Read a zip entry as text, taking it from what is `left` to unpack.
-pub(crate) fn read_capped(f: &mut impl Read, left: &mut u64, out: &mut String) -> Result<(), MeshError> {
-    let n = f.take(*left + 1).read_to_string(out)? as u64;
-    *left = left.checked_sub(n).ok_or_else(|| MeshError::Invalid("the 3MF unpacks to far more than a real model".into()))?;
-    Ok(())
+pub(crate) fn read_text(zip: &Archive, entry: &Entry, left: &mut u64) -> Result<String, MeshError> {
+    let too_big = || MeshError::Invalid("the 3MF unpacks to far more than a real model".into());
+    if entry.size() > *left {
+        return Err(too_big());
+    }
+    let bytes = zip.read(entry, *left).map_err(|e| MeshError::Invalid(format!("3MF zip: {e}")))?;
+    *left = left.checked_sub(bytes.len() as u64).ok_or_else(too_big)?;
+    String::from_utf8(bytes).map_err(|_| MeshError::Invalid("3MF text isn't UTF-8".into()))
 }
 
 #[cfg(test)]
