@@ -1,6 +1,7 @@
 //! The Prepare screen: the plate list and object tools on the left, the
 //! settings on the right, the start screen, and printer setup.
 
+use crate::dialog::FileDialog;
 use crate::app::{file_name, App, Op, Tool, View};
 use crate::scene::group;
 use crate::theme::{self, sb, Tone};
@@ -504,7 +505,11 @@ impl App {
             ui.menu_button(RichText::new("···").color(theme::MUTED), |ui| {
                 if ui.button("Import profile…").clicked() {
                     ui.close();
-                    if let Some(p) = rfd::FileDialog::new().add_filter("Profile", &["toml"]).pick_file() {
+                    let picked = FileDialog::new().add_filter("Profile", &["toml"]).pick_file();
+                    if let Err(e) = &picked {
+                        self.error(e.clone());
+                    }
+                    if let Ok(Some(p)) = picked {
                         match std::fs::read_to_string(&p).map_err(|e| e.to_string()).and_then(|t| Settings::from_toml(&t).map_err(|e| e.to_string())) {
                             Ok(mut s) => {
                                 // A profile picked here brings its G-code, but not where uploads go.
@@ -526,7 +531,11 @@ impl App {
                 }
                 if ui.button("Export profile…").clicked() {
                     ui.close();
-                    if let Some(p) = rfd::FileDialog::new().add_filter("Profile", &["toml"]).set_file_name("cr30-profile.toml").save_file() {
+                    let picked = FileDialog::new().add_filter("Profile", &["toml"]).set_file_name("cr30-profile.toml").save_file();
+                    if let Err(e) = &picked {
+                        self.error(e.clone());
+                    }
+                    if let Ok(Some(p)) = picked {
                         match std::fs::write(&p, self.settings.to_toml()) {
                             Ok(_) => self.toast(format!("Saved {}", file_name(&p)), Tone::Good),
                             Err(e) => self.error(e.to_string()),

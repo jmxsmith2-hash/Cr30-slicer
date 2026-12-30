@@ -18,5 +18,4 @@ Key sizes:
 
 `tests/geometry.rs` checks booleans, offsets and thick lines against brute force.
 
-General libraries still used (not slicing code), all by the app: eframe/egui
-and rfd.
+General libraries still used (not slicing code), all by the app: eframe/egui.

@@ -2,6 +2,7 @@
 //! slicing, undo, painting and the printer. The screens are drawn in
 //! `prepare`, `scene`, `device` and `calview`.
 
+use crate::dialog::FileDialog;
 use crate::monitor::Monitor;
 use crate::theme::{self, Toast, Tone};
 use crate::upload;
@@ -420,20 +421,24 @@ impl App {
     }
 
     pub(crate) fn open_dialog(&mut self, replace: bool) {
-        let mut d = rfd::FileDialog::new();
+        let mut d = FileDialog::new();
         d = if replace {
             d.add_filter("Models, projects and G-code", &["stl", "STL", "3mf", "3MF", "obj", "OBJ", "gcode", "GCODE", "gco"])
         } else {
             d.add_filter("3D models", &["stl", "STL", "3mf", "3MF", "obj", "OBJ"])
         };
-        if let Some(p) = d.pick_files() {
-            self.open_files(p, replace);
+        match d.pick_files() {
+            Ok(p) if !p.is_empty() => self.open_files(p, replace),
+            Ok(_) => {}
+            Err(e) => self.error(e),
         }
     }
 
     pub(crate) fn open_gcode_dialog(&mut self) {
-        if let Some(p) = rfd::FileDialog::new().add_filter("G-code", &["gcode", "GCODE", "gco", "g"]).pick_file() {
-            self.open_files(vec![p], false);
+        match FileDialog::new().add_filter("G-code", &["gcode", "GCODE", "gco", "g"]).pick_file() {
+            Ok(Some(p)) => self.open_files(vec![p], false),
+            Ok(None) => {}
+            Err(e) => self.error(e),
         }
     }
 
@@ -906,12 +911,14 @@ impl App {
 
     pub(crate) fn save_gcode(&mut self) {
         let Some(r) = &self.result else { return };
-        let dlg = rfd::FileDialog::new().add_filter("G-code", &["gcode"]).set_file_name(self.gcode_filename());
-        if let Some(path) = dlg.save_file() {
-            match std::fs::write(&path, &r.gcode) {
+        let dlg = FileDialog::new().add_filter("G-code", &["gcode"]).set_file_name(self.gcode_filename());
+        match dlg.save_file() {
+            Ok(Some(path)) => match std::fs::write(&path, &r.gcode) {
                 Ok(_) => self.toast(format!("Saved {}", file_name(&path)), Tone::Good),
                 Err(e) => self.error(format!("Couldn't save: {e}")),
-            }
+            },
+            Ok(None) => {}
+            Err(e) => self.error(e),
         }
     }
 
@@ -921,7 +928,13 @@ impl App {
         }
         let path = match (&self.project_path, ask) {
             (Some(p), false) => Some(p.clone()),
-            _ => rfd::FileDialog::new().add_filter("3MF project", &["3mf"]).set_file_name(format!("{}.3mf", self.base_name())).save_file(),
+            _ => match FileDialog::new().add_filter("3MF project", &["3mf"]).set_file_name(format!("{}.3mf", self.base_name())).save_file() {
+                Ok(path) => path,
+                Err(e) => {
+                    self.error(e);
+                    None
+                }
+            },
         };
         if let Some(path) = path {
             let r = project::save_3mf(&self.plate(), &self.settings)

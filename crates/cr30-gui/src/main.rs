@@ -5,6 +5,7 @@ mod app;
 mod calview;
 mod clock;
 mod device;
+mod dialog;
 mod http;
 mod json;
 mod monitor;
