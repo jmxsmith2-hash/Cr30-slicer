@@ -13,7 +13,6 @@ cr30-core = { path = "../cr30-core" }
 eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "persistence"] }
 egui_glow = "0.38"
 rfd = "0.18"
-ureq = { version = "3", default-features = false }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 
 # Windows needs nothing extra; Linux needs a windowing backend.

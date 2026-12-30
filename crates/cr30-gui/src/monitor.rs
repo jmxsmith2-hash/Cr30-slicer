@@ -3,7 +3,8 @@
 //! plus pause / resume / cancel and print speed.
 
 use crate::json::{self, Value};
-use crate::upload::{agent, base_url, read_reply};
+use crate::http;
+use crate::upload::{base_url, read_reply, REPLY_LIMIT};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -129,7 +130,7 @@ impl Monitor {
         let (h, sh) = (self.host.clone(), self.shared.clone());
         std::thread::spawn(move || {
             let url = format!("{}{path}", base_url(&h));
-            let r = match read_reply(&url, agent().post(&url).send(&[][..])) {
+            let r = match read_reply(&url, http::post(&url, None, &[], REPLY_LIMIT)) {
                 Ok(_) => done,
                 Err(e) => format!("Failed: {e}"),
             };
@@ -157,7 +158,7 @@ impl Monitor {
         let (h, sh) = (self.host.clone(), self.shared.clone());
         std::thread::spawn(move || {
             let url = format!("{}/server/job_queue/job?job_ids={id}", base_url(&h));
-            let r = match read_reply(&url, agent().delete(&url).call()) {
+            let r = match read_reply(&url, http::delete(&url, REPLY_LIMIT)) {
                 Ok(_) => "Removed from the queue".to_string(),
                 Err(e) => format!("Failed: {e}"),
             };
@@ -178,12 +179,12 @@ impl Drop for Monitor {
 pub fn queue_upload(host: &str, filename: &str, gcode: &[u8]) -> Result<String, String> {
     let name = crate::upload::upload(host, filename, gcode, false)?;
     let url = format!("{}/server/job_queue/job?filenames={}", base_url(host), name);
-    read_reply(&url, agent().post(&url).send(&[][..]))?;
+    read_reply(&url, http::post(&url, None, &[], REPLY_LIMIT))?;
     Ok(name)
 }
 
 fn get_json(url: &str) -> Result<Value, String> {
-    let body = read_reply(url, agent().get(url).call())?;
+    let body = read_reply(url, http::get(url, REPLY_LIMIT))?;
     json::parse(&body).map_err(|e| format!("bad reply from {url}: {e}"))
 }
 
@@ -275,12 +276,11 @@ pub fn resolve_url(host: &str, u: &str) -> String {
 }
 
 fn fetch_image(url: &str) -> Result<(usize, usize, Vec<u8>), String> {
-    let mut resp = agent().get(url).call().map_err(|e| format!("webcam: {e}"))?;
-    if !resp.status().is_success() {
-        return Err(format!("webcam: HTTP {} from {url}", resp.status().as_u16()));
+    let resp = http::get(url, 20 << 20).map_err(|e| format!("webcam: {e}"))?;
+    if !resp.ok() {
+        return Err(format!("webcam: HTTP {} from {url}", resp.status));
     }
-    let bytes = resp.body_mut().with_config().limit(20 << 20).read_to_vec().map_err(|e| e.to_string())?;
-    let img = image::load_from_memory(&bytes).map_err(|e| format!("webcam image: {e}"))?.to_rgba8();
+    let img = image::load_from_memory(&resp.body).map_err(|e| format!("webcam image: {e}"))?.to_rgba8();
     Ok((img.width() as usize, img.height() as usize, img.into_raw()))
 }
 

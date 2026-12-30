@@ -1,7 +1,7 @@
 //! Send G-code to a Creality Sonic Pad (or any Klipper host) via Moonraker.
 
+use crate::http::{self, Reply};
 use crate::json;
-use std::time::Duration;
 
 /// A printer address as typed or pasted, taken apart.
 pub(crate) struct Addr {
@@ -39,34 +39,23 @@ pub(crate) fn base_url(host: &str) -> String {
     format!("{}://{}:{}", a.scheme, a.host, a.port.as_deref().unwrap_or("7125"))
 }
 
-/// HTTP client. Error statuses come back as replies, so Moonraker's own
-/// explanation can be shown (see `read_reply`).
-pub(crate) fn agent() -> ureq::Agent {
-    ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(120)))
-        .timeout_connect(Some(Duration::from_secs(5)))
-        .http_status_as_error(false)
-        .build()
-        .into()
-}
+/// The most a reply from Moonraker may hold.
+pub(crate) const REPLY_LIMIT: usize = 10 << 20;
 
 /// The body of a successful reply. A failure says why in plain words:
 /// Moonraker's own message when it sent one ("Klippy Host not connected",
 /// "File currently in use"), else what went wrong reaching it.
-pub(crate) fn read_reply(url: &str, r: Result<ureq::http::Response<ureq::Body>, ureq::Error>) -> Result<String, String> {
+pub(crate) fn read_reply(url: &str, r: Result<Reply, http::Error>) -> Result<String, String> {
     let at = url.split("://").nth(1).and_then(|r| r.split('/').next()).unwrap_or(url).to_string();
-    let mut resp = r.map_err(|e| match e {
-        ureq::Error::HostNotFound => format!("can't find {at}: check the address"),
-        ureq::Error::Timeout(_) => format!("{at} didn't answer in time: is the Sonic Pad on and on this network?"),
-        ureq::Error::ConnectionFailed => format!("can't connect to {at}: is the Sonic Pad on and on this network?"),
-        ureq::Error::Io(io) if io.kind() == std::io::ErrorKind::ConnectionRefused => {
-            format!("nothing answers at {at}: is that the Sonic Pad, and is Moonraker running?")
-        }
+    let resp = r.map_err(|e| match e {
+        http::Error::HostNotFound => format!("can't find {at}: check the address"),
+        http::Error::Timeout => format!("{at} didn't answer in time: is the Sonic Pad on and on this network?"),
+        http::Error::Unreachable(_) => format!("can't connect to {at}: is the Sonic Pad on and on this network?"),
+        http::Error::Refused => format!("nothing answers at {at}: is that the Sonic Pad, and is Moonraker running?"),
         e => format!("{at}: {e}"),
     })?;
-    let status = resp.status();
-    let body = resp.body_mut().read_to_string().unwrap_or_default();
-    if status.is_success() {
+    let body = String::from_utf8_lossy(&resp.body).into_owned();
+    if resp.ok() {
         return Ok(body);
     }
     let said = json::parse(&body)
@@ -75,8 +64,8 @@ pub(crate) fn read_reply(url: &str, r: Result<ureq::http::Response<ureq::Body>, 
         .filter(|m| !m.is_empty());
     Err(match said {
         Some(m) => format!("the Sonic Pad says: {m}"),
-        None if status.as_u16() == 404 => format!("{at} isn't Moonraker (no such page): check the address and port"),
-        None => format!("{at} answered HTTP {}", status.as_u16()),
+        None if resp.status == 404 => format!("{at} isn't Moonraker (no such page): check the address and port"),
+        None => format!("{at} answered HTTP {}", resp.status),
     })
 }
 
@@ -89,7 +78,7 @@ fn one_line(s: &str) -> String {
 /// ("ready", "startup", "shutdown", "error") and what it says about it.
 pub fn test_connection(host: &str) -> Result<(String, String), String> {
     let url = format!("{}/printer/info", base_url(host));
-    let body = read_reply(&url, agent().get(&url).call())?;
+    let body = read_reply(&url, http::get(&url, REPLY_LIMIT))?;
     let v = json::parse(&body).map_err(|_| format!("{url} isn't Moonraker (not a JSON reply)"))?;
     let r = &v["result"];
     Ok((
@@ -128,7 +117,8 @@ pub fn upload(host: &str, filename: &str, gcode: &[u8], start_print: bool) -> Re
     );
     body.extend_from_slice(gcode);
     body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
-    let r = agent().post(&url).header("Content-Type", &format!("multipart/form-data; boundary={boundary}")).send(&body[..]);
+    let kind = format!("multipart/form-data; boundary={boundary}");
+    let r = http::post(&url, Some(&kind), &body, REPLY_LIMIT);
     read_reply(&url, r)?;
     Ok(safe_name)
 }
