@@ -245,9 +245,9 @@ fn print_card(ui: &mut egui::Ui, s: &PrinterStatus, action: &mut Option<&'static
         if left > 0.0 {
             ui.label(RichText::new("·").color(theme::BORDER));
             ui.label(RichText::new(format!("{} left", fmt_time(left))).color(theme::SOFT));
-            let done = chrono::Local::now() + chrono::Duration::seconds(left as i64);
+            let (_, done) = crate::clock::now_and_after(left);
             ui.label(RichText::new("·").color(theme::BORDER));
-            ui.label(RichText::new(format!("done at {}", done.format("%-I:%M %p"))).color(theme::SOFT));
+            ui.label(RichText::new(format!("done at {}", done.clock())).color(theme::SOFT));
         }
     });
     if !s.message.is_empty() {

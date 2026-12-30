@@ -591,9 +591,9 @@ impl App {
         let st = &r.stats;
         theme::caps(ui, if self.opened_gcode.is_some() { "Opened G-code" } else { "Print summary" });
         ui.label(sb(fmt_time(st.time_s)).size(34.0).color(Color32::WHITE));
-        let finish = chrono::Local::now() + chrono::Duration::seconds(st.time_s.max(0.0) as i64);
-        let day = if finish.date_naive() == chrono::Local::now().date_naive() { "" } else { " tomorrow" };
-        ui.label(RichText::new(format!("Finishes around {}{day} if you start now", finish.format("%-I:%M %p"))).color(theme::MUTED));
+        let (now, finish) = crate::clock::now_and_after(st.time_s);
+        let day = if finish.same_day(&now) { "" } else { " tomorrow" };
+        ui.label(RichText::new(format!("Finishes around {}{day} if you start now", finish.clock())).color(theme::MUTED));
         if self.opened_gcode.is_some() {
             ui.label(RichText::new("Times for other slicers' files leave out acceleration, so they come out short.").size(11.5).color(theme::MUTED));
         }

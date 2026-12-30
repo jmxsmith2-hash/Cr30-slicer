@@ -3,6 +3,7 @@
 
 mod app;
 mod calview;
+mod clock;
 mod device;
 mod monitor;
 mod prepare;
