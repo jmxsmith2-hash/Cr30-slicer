@@ -20,4 +20,4 @@ Key sizes:
 
 General libraries still used (not slicing code): rayon (threads), serde and toml
 (settings files), zip and quick-xml (3MF), and for the app eframe/egui, rfd, ureq,
-serde_json, image.
+image.

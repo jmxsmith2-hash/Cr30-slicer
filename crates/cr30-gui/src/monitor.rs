@@ -2,8 +2,8 @@
 //! temperatures with history, the webcam, the job queue and recent prints,
 //! plus pause / resume / cancel and print speed.
 
+use crate::json::{self, Value};
 use crate::upload::{agent, base_url, read_reply};
-use serde_json::Value;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -184,7 +184,7 @@ pub fn queue_upload(host: &str, filename: &str, gcode: &[u8]) -> Result<String, 
 
 fn get_json(url: &str) -> Result<Value, String> {
     let body = read_reply(url, agent().get(url).call())?;
-    serde_json::from_str(&body).map_err(|e| format!("bad reply from {url}: {e}"))
+    json::parse(&body).map_err(|e| format!("bad reply from {url}: {e}"))
 }
 
 pub fn parse_status(v: &Value) -> PrinterStatus {
@@ -239,7 +239,10 @@ pub fn parse_queue(v: &Value) -> Vec<QueuedJob> {
         .map(|a| {
             a.iter()
                 .map(|j| QueuedJob {
-                    id: j["job_id"].as_str().map(|s| s.to_string()).unwrap_or_else(|| j["job_id"].to_string()),
+                    id: match &j["job_id"] {
+                        Value::String(s) | Value::Number(s) => s.clone(),
+                        _ => String::new(),
+                    },
                     filename: j["filename"].as_str().unwrap_or("").to_string(),
                 })
                 .collect()
@@ -255,7 +258,7 @@ fn queue(host: &str) -> Result<Vec<QueuedJob>, String> {
 /// server on port 80, not by Moonraker.
 fn find_snapshot_url(host: &str) -> Result<String, String> {
     let v = get_json(&format!("{}/server/webcams/list", base_url(host)))?;
-    let cams = v["result"]["webcams"].as_array().cloned().unwrap_or_default();
+    let cams = v["result"]["webcams"].as_array().unwrap_or_default();
     let cam = cams.iter().find(|c| c["enabled"].as_bool() != Some(false)).ok_or("no webcam set up on the printer")?;
     let u = cam["snapshot_url"].as_str().filter(|s| !s.is_empty()).ok_or("the webcam has no snapshot URL")?;
     Ok(resolve_url(host, u))
@@ -287,7 +290,7 @@ mod tests {
 
     #[test]
     fn parses_moonraker_status() {
-        let v: Value = serde_json::from_str(
+        let v = json::parse(
             r#"{"result":{"eventtime":1.0,"status":{
                 "print_stats":{"state":"printing","filename":"part.gcode","print_duration":600.5,"message":""},
                 "display_status":{"progress":0.25,"message":null},
@@ -308,14 +311,14 @@ mod tests {
 
     #[test]
     fn parses_history_and_queue() {
-        let h: Value = serde_json::from_str(
+        let h = json::parse(
             r#"{"result":{"count":2,"jobs":[{"filename":"a.gcode","status":"completed","print_duration":3120.0},{"filename":"b.gcode","status":"cancelled","print_duration":60}]}}"#,
         )
         .unwrap();
         let jobs = parse_history(&h);
         assert_eq!(jobs.len(), 2);
         assert_eq!(jobs[1].status, "cancelled");
-        let q: Value = serde_json::from_str(
+        let q = json::parse(
             r#"{"result":{"queued_jobs":[{"filename":"c.gcode","job_id":"0000000066D99C90","time_added":1.0,"time_in_queue":2.0}],"queue_state":"ready"}}"#,
         )
         .unwrap();

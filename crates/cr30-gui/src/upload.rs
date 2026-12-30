@@ -1,5 +1,6 @@
 //! Send G-code to a Creality Sonic Pad (or any Klipper host) via Moonraker.
 
+use crate::json;
 use std::time::Duration;
 
 /// A printer address as typed or pasted, taken apart.
@@ -68,7 +69,7 @@ pub(crate) fn read_reply(url: &str, r: Result<ureq::http::Response<ureq::Body>, 
     if status.is_success() {
         return Ok(body);
     }
-    let said = serde_json::from_str::<serde_json::Value>(&body)
+    let said = json::parse(&body)
         .ok()
         .and_then(|v| v["error"]["message"].as_str().map(one_line))
         .filter(|m| !m.is_empty());
@@ -89,7 +90,7 @@ fn one_line(s: &str) -> String {
 pub fn test_connection(host: &str) -> Result<(String, String), String> {
     let url = format!("{}/printer/info", base_url(host));
     let body = read_reply(&url, agent().get(&url).call())?;
-    let v: serde_json::Value = serde_json::from_str(&body).map_err(|_| format!("{url} isn't Moonraker (not a JSON reply)"))?;
+    let v = json::parse(&body).map_err(|_| format!("{url} isn't Moonraker (not a JSON reply)"))?;
     let r = &v["result"];
     Ok((
         r["state"].as_str().unwrap_or("unknown").to_string(),
