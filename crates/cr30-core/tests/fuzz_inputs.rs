@@ -2,6 +2,7 @@
 //! gets thousands of mangled versions of a good file (bytes flipped, cut
 //! short, chunks repeated or dropped) and random garbage.
 
+use cr30_core::config::{Field, Value};
 use cr30_core::settings::Settings;
 use cr30_core::{check, gcode_import, project, Mesh};
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -215,26 +216,27 @@ fn mangled_meshes_slice_or_are_refused() {
 }
 
 /// Every number in the settings, as a path into the TOML tree.
-fn numeric_paths(v: &toml::Value, at: &mut Vec<String>, out: &mut Vec<Vec<String>>) {
+fn numeric_paths(v: &Value, at: &mut Vec<String>, out: &mut Vec<Vec<String>>) {
     match v {
-        toml::Value::Table(t) => {
-            for (k, x) in t {
-                at.push(k.clone());
+        Value::Table(t) => {
+            for (k, x) in t.iter() {
+                at.push(k.to_string());
                 numeric_paths(x, at, out);
                 at.pop();
             }
         }
-        toml::Value::Integer(_) | toml::Value::Float(_) => out.push(at.clone()),
+        Value::Integer(_) | Value::Float(_) => out.push(at.clone()),
         _ => {}
     }
 }
 
-fn set_path(v: &mut toml::Value, path: &[String], x: toml::Value) {
+fn set_path(v: &mut Value, path: &[String], x: Value) {
     let mut cur = v;
-    for k in &path[..path.len() - 1] {
-        cur = cur.get_mut(k.as_str()).unwrap();
+    for k in path {
+        let Value::Table(t) = cur else { panic!("{k} isn't in a table") };
+        cur = t.get_mut(k).unwrap();
     }
-    *cur.get_mut(path[path.len() - 1].as_str()).unwrap() = x;
+    *cur = x;
 }
 
 /// Slice in a thread so a hang is caught: Ok(Some(errors)) if sliced,
@@ -261,7 +263,7 @@ fn slice_guarded(m: &Mesh, s: &Settings, secs: u64) -> Result<Option<usize>, Str
 /// self-check; never crash or hang. SETTINGS_FUZZ_N for a longer run.
 #[test]
 fn extreme_settings_never_crash_or_hang() {
-    let base = toml::Value::try_from(Settings::default()).unwrap();
+    let base = Settings::default().to_value().unwrap();
     let mut paths = Vec::new();
     numeric_paths(&base, &mut Vec::new(), &mut paths);
     let mut m = Mesh::cube([12.0, 12.0, 6.0]);
@@ -279,19 +281,19 @@ fn extreme_settings_never_crash_or_hang() {
             // across the usual range, so settings the validator accepts get
             // pushed to their edges together.
             let x = match (&base_value(&base, p), r.below(2)) {
-                (toml::Value::Integer(_), 0) => {
-                    toml::Value::Integer([0, -1, 1, 1_000_000, i32::MAX as i64][r.below(5)])
+                (Value::Integer(_), 0) => {
+                    Value::Integer([0, -1, 1, 1_000_000, i32::MAX as i64][r.below(5)])
                 }
-                (toml::Value::Integer(_), _) => toml::Value::Integer([0, 1, 2, 3, 5, 10, 20, 50, 100][r.below(9)]),
-                (_, 0) => toml::Value::Float([0.0, -1.0, 1e-6, 1e6, 1e12, f64::NAN, f64::INFINITY, -1e6][r.below(8)]),
-                _ => toml::Value::Float(
+                (Value::Integer(_), _) => Value::Integer([0, 1, 2, 3, 5, 10, 20, 50, 100][r.below(9)]),
+                (_, 0) => Value::Float([0.0, -1.0, 1e-6, 1e6, 1e12, f64::NAN, f64::INFINITY, -1e6][r.below(8)]),
+                _ => Value::Float(
                     [0.0, 0.02, 0.05, 0.1, 0.2, 0.3, 0.4, 0.5, 0.8, 1.0, 1.5, 2.0, 5.0, 10.0, 20.0, 50.0, 100.0, 250.0, 1000.0][r.below(19)],
                 ),
             };
-            what.push(format!("{} = {x}", p.join(".")));
+            what.push(format!("{} = {x:?}", p.join(".")));
             set_path(&mut v, p, x);
         }
-        let Ok(mut s) = v.try_into::<Settings>() else { continue };
+        let Ok(mut s) = Settings::from_value(&v) else { continue };
         s.migrate();
         if s.problems().is_empty() {
             accepted += 1;
@@ -306,10 +308,11 @@ fn extreme_settings_never_crash_or_hang() {
     assert!(bad.is_empty(), "{} bad settings:\n{}", bad.len(), bad.join("\n"));
 }
 
-fn base_value(v: &toml::Value, path: &[String]) -> toml::Value {
+fn base_value(v: &Value, path: &[String]) -> Value {
     let mut cur = v;
     for k in path {
-        cur = cur.get(k.as_str()).unwrap();
+        let Value::Table(t) = cur else { panic!("{k} isn't in a table") };
+        cur = t.get(k).unwrap();
     }
     cur.clone()
 }

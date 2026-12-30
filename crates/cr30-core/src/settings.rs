@@ -1,15 +1,16 @@
 //! All slicer settings. Grouped into printer, material and process profiles,
 //! each serialisable to TOML so they can be saved and shared.
 
-use serde::{Deserialize, Serialize};
+use crate::config::{self, names, record};
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Firmware {
     Klipper,
     Marlin,
 }
+names!(Firmware { Klipper, Marlin });
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InfillPattern {
     Rectilinear,
     Grid,
@@ -22,6 +23,7 @@ pub enum InfillPattern {
     /// Branches that only hold up top surfaces: least plastic, fastest.
     Lightning,
 }
+names!(InfillPattern { Rectilinear, Grid, Gyroid, Honeycomb, Cubic, AdaptiveCubic, Lightning });
 
 impl InfillPattern {
     pub fn all() -> [InfillPattern; 7] {
@@ -48,7 +50,7 @@ impl InfillPattern {
     }
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BrimType {
     None,
     /// A flat ring on the belt around the part's footprint.
@@ -56,8 +58,9 @@ pub enum BrimType {
     /// Round pads on the footprint's corners only (easy to remove).
     MouseEars,
 }
+names!(BrimType { None, Outer, MouseEars });
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SeamMode {
     /// Line seams up on one side, preferring hidden concave corners.
     Aligned,
@@ -66,8 +69,9 @@ pub enum SeamMode {
     /// Scatter seams to avoid a visible line.
     Random,
 }
+names!(SeamMode { Aligned, Nearest, Random });
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SupportStyle {
     /// Columns that fill the whole area under an overhang (sturdy, easy).
     Grid,
@@ -75,17 +79,18 @@ pub enum SupportStyle {
     /// smaller scars, easy to remove from curved parts).
     Tree,
 }
+names!(SupportStyle { Grid, Tree });
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WallOrder {
     InnerOuter,
     OuterInner,
     /// Inner, then outer, then remaining inner walls: best surface + accuracy.
     InnerOuterInner,
 }
+names!(WallOrder { InnerOuter, OuterInner, InnerOuterInner });
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(default)]
+#[derive(Clone, Debug)]
 pub struct PrinterSettings {
     pub name: String,
     pub firmware: Firmware,
@@ -131,6 +136,9 @@ pub struct PrinterSettings {
     /// Sonic Pad / Moonraker address, e.g. 192.168.1.50 (port 7125 default).
     pub moonraker_host: String,
 }
+record!(PrinterSettings {
+    name, firmware, bed_width, gantry_travel, gantry_angle, belt_direction, belt_scale, nozzle_diameter, filament_diameter, max_accel, max_speed, travel_speed, travel_accel, square_corner_velocity, bowden, belt_level, retract_length, retract_speed, deretract_extra, retract_min_travel, wipe_distance, arc_fitting, arc_tolerance, start_gcode, end_gcode, moonraker_host,
+});
 
 impl Default for PrinterSettings {
     fn default() -> Self {
@@ -316,8 +324,7 @@ M84 X Y E
 "#,
 ];
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(default)]
+#[derive(Clone, Debug)]
 pub struct MaterialSettings {
     pub name: String,
     /// PLA, PETG, TPU, ABS, ASA... written to the G-code header.
@@ -351,6 +358,9 @@ pub struct MaterialSettings {
     /// fan_max at min_layer_time, seconds.
     pub full_fan_layer_time: f64,
 }
+record!(MaterialSettings {
+    name, filament_type, nozzle_temp, first_layer_nozzle_temp, bed_temp, max_volumetric_flow, flow_ratio, density, cost_per_kg, pressure_advance, fan_min, fan_max, fan_off_first_layers, min_layer_time, min_print_speed, bridge_fan, retract_length, retract_speed, overhang_fan, support_interface_fan, full_fan_layer_time,
+});
 
 impl Default for MaterialSettings {
     fn default() -> Self {
@@ -544,8 +554,7 @@ impl MaterialSettings {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(default)]
+#[derive(Clone, Debug)]
 pub struct ProcessSettings {
     pub name: String,
     /// Layer thickness measured perpendicular to the layer, mm.
@@ -680,6 +689,9 @@ pub struct ProcessSettings {
     /// Lightning infill: how far branches may lean per layer, degrees.
     pub lightning_angle: f64,
 }
+record!(ProcessSettings {
+    name, layer_height, line_width, outer_wall_width, first_layer_width, wall_count, wall_order, top_layers, bottom_layers, belt_floor_thickness, infill_density, infill_pattern, infill_wall_overlap, seam, gap_fill, thin_walls, variable_width, min_line_width, max_line_width_factor, adaptive_layers, adaptive_min_height, adaptive_max_height, adaptive_max_cusp, bridge_detection, bridge_speed, bridge_flow, initial_layers, belt_contact_band, belt_contact_flow, outer_wall_speed, inner_wall_speed, infill_speed, solid_infill_speed, top_speed, support_speed, gap_fill_speed, initial_layer_speed, belt_contact_speed, overhang_speed, small_perimeter_speed, small_perimeter_threshold, outer_wall_accel, inner_wall_accel, infill_accel, top_accel, initial_layer_accel, support_enabled, support_style, support_angle, support_density, support_xy_gap, support_interface_layers, support_min_area, support_skip_gap, tree_tip_diameter, tree_max_diameter, tree_branch_angle, tree_tip_spacing, copies, copy_gap, ironing, ironing_flow, ironing_speed, wavy_infill, wavy_infill_amplitude, wavy_infill_wavelength, scarf_seam, scarf_length, scarf_start_height, scarf_steps, fuzzy_skin, fuzzy_thickness, fuzzy_point_distance, brim_type, brim_width, ear_diameter, brim_gap, painted_layer_height, lightning_angle,
+});
 
 impl Default for ProcessSettings {
     fn default() -> Self {
@@ -823,8 +835,7 @@ impl ProcessSettings {
 }
 
 /// Per-object changes on top of the process profile. `None` = use the profile.
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
-#[serde(default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct ObjectOverrides {
     pub wall_count: Option<u32>,
     pub top_layers: Option<u32>,
@@ -840,6 +851,9 @@ pub struct ObjectOverrides {
     pub scarf_seam: Option<bool>,
     pub wavy_infill: Option<bool>,
 }
+record!(ObjectOverrides {
+    wall_count, top_layers, bottom_layers, infill_density, infill_pattern, support_enabled, seam, ironing, flow_ratio, fuzzy_skin, scarf_seam, wavy_infill,
+});
 
 impl ObjectOverrides {
     pub fn is_empty(&self) -> bool {
@@ -885,13 +899,15 @@ impl ObjectOverrides {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(default)]
+#[derive(Clone, Debug)]
 pub struct Settings {
     pub printer: PrinterSettings,
     pub material: MaterialSettings,
     pub process: ProcessSettings,
 }
+record!(Settings {
+    printer, material, process,
+});
 
 impl Default for Settings {
     fn default() -> Self {
@@ -914,10 +930,10 @@ fn num(v: f64) -> String {
 
 impl Settings {
     pub fn to_toml(&self) -> String {
-        toml::to_string_pretty(self).unwrap_or_default()
+        config::to_string(self)
     }
-    pub fn from_toml(s: &str) -> Result<Self, toml::de::Error> {
-        let mut st: Settings = toml::from_str(s)?;
+    pub fn from_toml(s: &str) -> Result<Self, config::Error> {
+        let mut st: Settings = config::from_str(s)?;
         st.migrate();
         Ok(st)
     }

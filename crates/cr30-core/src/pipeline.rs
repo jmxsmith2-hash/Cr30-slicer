@@ -1,5 +1,6 @@
 //! End-to-end slicing: mesh + settings → toolpaths + G-code.
 
+use crate::config::record;
 use crate::par;
 use crate::belt::BeltTransform;
 use crate::gcode::{self, Stats};
@@ -59,8 +60,7 @@ pub fn paint_mask(tag: u8) -> u8 {
 }
 
 /// A change that takes effect from a belt position on (calibration prints).
-#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
-#[serde(default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct BeltChange {
     /// Absolute belt position (machine Z, mm) from which this applies.
     pub at: f64,
@@ -71,6 +71,9 @@ pub struct BeltChange {
     /// Shown in the G-code next to the change.
     pub label: String,
 }
+record!(BeltChange {
+    at, nozzle_temp, pressure_advance, retract_length, fan, label,
+});
 
 /// Changes along the belt come from calibration prints, but a project file can
 /// carry them too: each value must be one a calibration could ask for.

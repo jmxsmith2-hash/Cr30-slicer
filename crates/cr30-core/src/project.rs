@@ -7,30 +7,58 @@
 use crate::mesh::{Mesh, MeshError};
 use crate::pipeline::{BeltChange, Plate, PlateObject};
 use crate::settings::{ObjectOverrides, Settings};
-use serde::{Deserialize, Serialize};
+use crate::config::{self, record, Field, Value};
 use std::fmt::Write as _;
 use crate::zip::{Archive, Writer};
 
 const PROJECT_FILE: &str = "Metadata/cr30_project.toml";
 const MAX_PROJECT_TEXT: u64 = 256 << 20;
 
-#[derive(Serialize, Deserialize, Default)]
+#[derive(Default)]
 struct ProjectFile {
     version: u32,
     settings: Settings,
     objects: Vec<ProjectObject>,
-    #[serde(default)]
     changes: Vec<BeltChange>,
 }
 
-#[derive(Serialize, Deserialize, Default)]
-#[serde(default)]
+impl ProjectFile {
+    fn to_text(&self) -> String {
+        let ProjectFile { version, settings, objects, changes } = self;
+        let mut table = config::Table::default();
+        for (key, value) in [("version", version.to_value()), ("settings", settings.to_value()), ("objects", objects.to_value()), ("changes", changes.to_value())] {
+            if let Some(value) = value {
+                table.insert(key, value);
+            }
+        }
+        config::write(&table)
+    }
+
+    /// Unlike a profile, a project must have its version, settings and
+    /// objects: without them it isn't one of ours.
+    fn from_text(text: &str) -> Result<ProjectFile, config::Error> {
+        fn read<T: Field>(table: &config::Table, key: &str) -> Result<T, config::Error> {
+            let value: &Value = table.get(key).ok_or_else(|| config::Error { line: 0, what: format!("no {key}") })?;
+            T::from_value(value).map_err(|e| e.inside(key))
+        }
+        let table = config::parse(text)?;
+        Ok(ProjectFile {
+            version: read(&table, "version")?,
+            settings: read(&table, "settings")?,
+            objects: read(&table, "objects")?,
+            changes: if table.get("changes").is_some() { read(&table, "changes")? } else { Vec::new() },
+        })
+    }
+}
+
+#[derive(Default)]
 struct ProjectObject {
     name: String,
     overrides: ObjectOverrides,
     /// Run-length encoded support paint: "count:tag,count:tag,...".
     paint: String,
 }
+record!(ProjectObject { name, overrides, paint });
 
 fn escape_xml(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
@@ -126,7 +154,7 @@ pub fn save_3mf(plate: &Plate, settings: &Settings) -> Result<Vec<u8>, MeshError
                 .collect(),
             changes: plate.changes.clone(),
         };
-        let text = toml::to_string_pretty(&proj).map_err(|e| MeshError::Invalid(e.to_string()))?;
+        let text = proj.to_text();
         zip.add(PROJECT_FILE, text.as_bytes()).map_err(io)?;
     zip.finish().map_err(io)
 }
@@ -144,7 +172,7 @@ pub fn load_3mf(data: &[u8]) -> Result<LoadedProject, MeshError> {
     if let Ok(zip) = Archive::open(data) {
         if let Some(entry) = zip.find(PROJECT_FILE) {
             if let Ok(text) = crate::mesh::read_text(&zip, entry, &mut { MAX_PROJECT_TEXT }) {
-                proj = toml::from_str::<ProjectFile>(&text).ok();
+                proj = ProjectFile::from_text(&text).ok();
                 if let Some(p) = proj.as_mut() {
                     p.settings.migrate();
                 }
