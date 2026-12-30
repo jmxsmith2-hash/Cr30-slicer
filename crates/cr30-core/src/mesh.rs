@@ -615,6 +615,8 @@ fn parse_3mf_model(text: &str) -> Result<ThreeMfModel, MeshError> {
     let mut reader = xml::Reader::new(text);
     let mut model = ThreeMfModel { unit_scale: 1.0, ..Default::default() };
     let mut cur: Option<(u32, ThreeMfObject)> = None;
+    // One list, refilled for each tag: a big model has millions of them.
+    let mut attrs: Vec<(&str, &str)> = Vec::new();
     while let Some(tag) = reader.next().map_err(|e| MeshError::Invalid(format!("3MF xml: {e}")))? {
         let (element, attributes) = match tag {
             xml::Tag::Open { name, attributes, .. } => (xml::local(name), attributes),
@@ -627,11 +629,14 @@ fn parse_3mf_model(text: &str) -> Result<ThreeMfModel, MeshError> {
                 continue;
             }
         };
-        let attrs: HashMap<&str, &str> = xml::attributes(attributes).map(|(k, v)| (xml::local(k), v)).collect();
-        let num = |k: &str| attrs.get(k).and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
+        attrs.clear();
+        attrs.extend(xml::attributes(attributes).map(|(k, v)| (xml::local(k), v)));
+        // The last of a repeated name counts.
+        let get = |k: &str| attrs.iter().rev().find(|a| a.0 == k).map(|a| a.1);
+        let num = |k: &str| get(k).and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
         match element {
             "model" => {
-                model.unit_scale = match attrs.get("unit").copied() {
+                model.unit_scale = match get("unit") {
                     Some("micron") => 0.001,
                     Some("centimeter") => 10.0,
                     Some("inch") => 25.4,
@@ -642,7 +647,7 @@ fn parse_3mf_model(text: &str) -> Result<ThreeMfModel, MeshError> {
             }
             "object" => {
                 let id = num("id") as u32;
-                let name = attrs.get("name").map(|n| unescape_xml(n));
+                let name = get("name").map(unescape_xml);
                 cur = Some((id, ThreeMfObject { name, ..Default::default() }));
             }
             "vertex" => {
@@ -657,12 +662,12 @@ fn parse_3mf_model(text: &str) -> Result<ThreeMfModel, MeshError> {
             }
             "component" => {
                 if let Some((_, o)) = cur.as_mut() {
-                    let tf = attrs.get("transform").map(|s| parse_transform(s)).unwrap_or(IDENTITY);
-                    o.components.push((attrs.get("path").map(|p| p.to_string()), num("objectid") as u32, tf));
+                    let tf = get("transform").map(parse_transform).unwrap_or(IDENTITY);
+                    o.components.push((get("path").map(str::to_string), num("objectid") as u32, tf));
                 }
             }
             "item" => {
-                let tf = attrs.get("transform").map(|s| parse_transform(s)).unwrap_or(IDENTITY);
+                let tf = get("transform").map(parse_transform).unwrap_or(IDENTITY);
                 model.build.push((num("objectid") as u32, tf));
             }
             _ => {}
