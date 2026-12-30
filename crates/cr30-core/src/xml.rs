@@ -6,8 +6,13 @@
 //! values borrow from the document, with entities left as written.
 
 pub(crate) enum Tag<'a> {
-    /// `<name …>` or, with `empty`, `<name …/>`.
-    Open { name: &'a str, attributes: &'a str, empty: bool },
+    /// `<name …>` or, with `empty`, `<name …/>`, which gets no `Close`.
+    Open {
+        name: &'a str,
+        attributes: &'a str,
+        #[cfg_attr(not(test), allow(dead_code))]
+        empty: bool,
+    },
     /// `</name>`.
     Close { name: &'a str },
 }
