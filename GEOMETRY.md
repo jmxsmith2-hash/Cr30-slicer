@@ -18,4 +18,22 @@ Key sizes:
 
 `tests/geometry.rs` checks booleans, offsets and thick lines against brute force.
 
-General libraries still used (not slicing code), all by the app: eframe/egui.
+## Own code in place of general libraries
+
+| Was | Now | Where |
+|---|---|---|
+| rayon | threads | `cr30-core/src/par.rs` |
+| serde, toml | settings and project text | `cr30-core/src/config.rs` |
+| zip | 3MF container and compression | `cr30-core/src/zip.rs`, `deflate.rs` |
+| quick-xml | 3MF model tags | `cr30-core/src/xml.rs` |
+| thiserror | the error type | `cr30-core/src/mesh.rs` |
+| ureq | talking to the printer | `cr30-gui/src/http.rs` |
+| serde_json | the printer's replies | `cr30-gui/src/json.rs` |
+| image | webcam JPEG and PNG | `cr30-gui/src/picture.rs` |
+| rfd | open and save windows | `cr30-gui/src/dialog.rs` |
+| chrono | local clock time | `cr30-gui/src/clock.rs` |
+
+The only libraries named by the project now are eframe and egui_glow (the window,
+widgets, text and OpenGL). They bring others in underneath, some of which are the
+ones replaced above (serde, image, thiserror), and the fonts in
+`cr30-gui/assets` are Inter and JetBrains Mono.
