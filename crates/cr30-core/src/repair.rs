@@ -1,9 +1,9 @@
 //! Mesh repair, splitting into parts, and cutting with a plane.
 
+use crate::par;
 use crate::mesh::{Aabb, Mesh};
 use crate::delaunay::Triangulation;
 use crate::geom::HashMap;
-use rayon::prelude::*;
 use std::collections::VecDeque;
 
 /// The undirected edges of a triangle list: every (edge, triangle) pair,
@@ -25,11 +25,11 @@ pub(crate) fn edge_key(a: u32, b: u32) -> u64 {
 impl EdgeTable {
     pub(crate) fn new(tris: &[[u32; 3]]) -> EdgeTable {
         let mut half: Vec<(u64, u32)> = tris
-            .par_iter()
+            .iter()
             .enumerate()
-            .flat_map_iter(|(i, t)| (0..3).map(move |k| (edge_key(t[k], t[(k + 1) % 3]), (i as u32) << 2 | k as u32)))
+            .flat_map(|(i, t)| (0..3).map(move |k| (edge_key(t[k], t[(k + 1) % 3]), (i as u32) << 2 | k as u32)))
             .collect();
-        half.par_sort_unstable();
+        par::sort(&mut half);
         let mut slots = vec![[(0u32, 0u32); 3]; tris.len()];
         let mut start = 0usize;
         for run in half.chunk_by(|a, b| a.0 == b.0) {

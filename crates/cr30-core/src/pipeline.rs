@@ -1,5 +1,6 @@
 //! End-to-end slicing: mesh + settings → toolpaths + G-code.
 
+use crate::par;
 use crate::belt::BeltTransform;
 use crate::gcode::{self, Stats};
 use crate::geom::{self, Shapes};
@@ -13,7 +14,6 @@ use crate::slice::{
     paint_regions, painted_ranges, plan_adaptive, plan_uniform, slice_plan, LayerPlan, LayerSlice, MachineMesh,
 };
 use crate::support::{self, SupportLayer};
-use rayon::prelude::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
@@ -437,7 +437,7 @@ pub fn slice_plate(plate: &Plate, s: &Settings, progress: Progress) -> Result<Sl
     tm("checks");
     progress(0.02, "Transforming to belt space");
     let obj_settings: Vec<Settings> = objects.iter().map(|o| s.with_overrides(&o.overrides)).collect();
-    let machine: Vec<MachineMesh> = objects.par_iter().map(|o| MachineMesh::new(&o.mesh, &t)).collect();
+    let machine: Vec<MachineMesh> = par::map(&objects, |_, o: &&PlateObject| MachineMesh::new(&o.mesh, &t));
     let wants_support: Vec<bool> = objects
         .iter()
         .zip(&obj_settings)
@@ -516,9 +516,7 @@ pub fn slice_plate(plate: &Plate, s: &Settings, progress: Progress) -> Result<Sl
     progress(0.08, "Slicing");
     let mut obj_slices: Vec<Vec<LayerSlice>> = machine.iter().map(|m| slice_plan(m, &plan)).collect();
     let n = plan.len();
-    let mut all: Vec<LayerSlice> = (0..n)
-        .into_par_iter()
-        .map(|i| {
+    let mut all: Vec<LayerSlice> = par::map_range(n, |i| {
             let base = &obj_slices[0][i];
             let shapes = if obj_slices.len() == 1 {
                 base.shapes.clone()
@@ -527,8 +525,7 @@ pub fn slice_plate(plate: &Plate, s: &Settings, progress: Progress) -> Result<Sl
                 geom::union_all(&parts)
             };
             LayerSlice { z: base.z, height: base.height, step: base.step, shapes }
-        })
-        .collect();
+    });
     if all.iter().all(|l| l.shapes.is_empty()) {
         return Err("Slicing produced no layers. Is the model watertight and on the belt?".into());
     }
@@ -556,11 +553,9 @@ pub fn slice_plate(plate: &Plate, s: &Settings, progress: Progress) -> Result<Sl
                 Vec::new()
             };
             let ov = support::apply_paint(&obj_slices[k], auto, &enforce, &block, os.process.support_enabled, w);
-            ov_all = ov_all
-                .into_par_iter()
-                .zip(ov)
-                .map(|(a, b)| if a.is_empty() { b } else if b.is_empty() { a } else { geom::union(&a, &b) })
-                .collect();
+            ov_all = par::map_owned(ov_all.into_iter().zip(ov).collect(), |_, (a, b)| {
+                if a.is_empty() { b } else if b.is_empty() { a } else { geom::union(&a, &b) }
+            });
         }
         let sup = support::generate(&all, &ov_all, s, &t);
         // Per object: ten copies of a part whose supports barely touch it
@@ -591,7 +586,7 @@ pub fn slice_plate(plate: &Plate, s: &Settings, progress: Progress) -> Result<Sl
     let mut brims: Vec<Vec<ExtrusionPath>> = if brim_region.is_empty() {
         Vec::new()
     } else {
-        plan.par_iter().map(|pl| crate::brim::layer_paths(&brim_region, pl, p.first_layer_width)).collect()
+        par::map(&plan, |_, pl| crate::brim::layer_paths(&brim_region, pl, p.first_layer_width))
     };
 
     // Where a brim already covers the belt, supports need no foot of their own.
@@ -665,17 +660,14 @@ pub fn slice_plate(plate: &Plate, s: &Settings, progress: Progress) -> Result<Sl
     let ctx = LayerCtx { s, t, objects: &obj_layers, supports: &supports, seam_x, brims: &brims };
     let done = AtomicUsize::new(0);
     let n = all.len();
-    let mut layers: Vec<LayerPaths> = (0..n)
-        .into_par_iter()
-        .map(|i| {
+    let mut layers: Vec<LayerPaths> = par::map_range(n, |i| {
             let l = build_layer(&ctx, i);
             let d = done.fetch_add(1, Ordering::Relaxed) + 1;
             if d % 16 == 0 {
                 progress(0.3 + 0.6 * d as f32 / n as f32, "Building toolpaths");
             }
             l
-        })
-        .collect();
+    });
 
     tm("toolpaths");
     // Slivers at the far end can be too thin to print: drop trailing empty layers.

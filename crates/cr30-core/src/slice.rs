@@ -1,9 +1,9 @@
 //! Mesh → per-layer polygons, in belt machine space.
 
+use crate::par;
 use crate::belt::BeltTransform;
 use crate::geom::{self, Contour, Point, Shapes};
 use crate::mesh::Mesh;
-use rayon::prelude::*;
 use crate::geom::HashMap;
 
 /// A mesh transformed into machine space, ready to slice.
@@ -250,10 +250,7 @@ pub fn slice_plan(m: &MachineMesh, plan: &[LayerPlan]) -> Vec<LayerSlice> {
             b.push(ti as u32);
         }
     }
-    buckets
-        .par_iter()
-        .enumerate()
-        .map(|(i, tris)| {
+    par::map(&buckets, |i, tris| {
             let z = mids[i];
             let shapes = if tris.is_empty() {
                 Vec::new()
@@ -264,8 +261,7 @@ pub fn slice_plan(m: &MachineMesh, plan: &[LayerPlan]) -> Vec<LayerSlice> {
                 drop_sliver_holes(geom::from_contours(&contours))
             };
             LayerSlice { z: z - z0, height: plan[i].height, step: plan[i].step, shapes }
-        })
-        .collect()
+    })
 }
 
 /// Holes narrower on average than this (2·area/perimeter, mm) are closed.
@@ -332,10 +328,7 @@ pub fn paint_regions(m: &MachineMesh, paint: &[u8], tag: u8, plan: &[LayerPlan],
     if !any {
         return vec![Vec::new(); plan.len()];
     }
-    per_layer
-        .into_par_iter()
-        .map(|cs| if cs.is_empty() { Vec::new() } else { geom::from_contours(&cs) })
-        .collect()
+    par::map_owned(per_layer, |_, cs| if cs.is_empty() { Vec::new() } else { geom::from_contours(&cs) })
 }
 
 fn stroke(a: Point, b: Point, r: f64) -> Contour {

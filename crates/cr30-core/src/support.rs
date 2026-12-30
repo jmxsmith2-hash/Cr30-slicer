@@ -8,11 +8,11 @@
 //! supports are propagated layer by layer with that shift, clipped against
 //! the part (with an XY gap) and against the belt surface (Y >= 0).
 
+use crate::par;
 use crate::belt::BeltTransform;
 use crate::geom::{self, Shapes};
 use crate::settings::{Settings, SupportStyle};
 use crate::slice::LayerSlice;
-use rayon::prelude::*;
 
 #[derive(Clone, Debug, Default)]
 pub struct SupportLayer {
@@ -53,9 +53,7 @@ pub fn overhangs(slices: &[LayerSlice], s: &Settings, t: &BeltTransform) -> Vec<
     let tan = p.support_angle.clamp(5.0, 89.0).to_radians().tan();
     let flat_tan = (90.0 - t.sin.atan2(t.cos).to_degrees() - FLAT_MARGIN).clamp(5.0, 89.0).to_radians().tan();
     let belt = rect(-1e4, -1e4, 1e4, w);
-    (0..slices.len())
-        .into_par_iter()
-        .map(|i| {
+    par::map_range(slices.len(), |i| {
             let cur = &slices[i].shapes;
             if cur.is_empty() {
                 return Vec::new();
@@ -100,8 +98,7 @@ pub fn overhangs(slices: &[LayerSlice], s: &Settings, t: &BeltTransform) -> Vec<
                 ov = geom::union(&ov, &floating);
             }
             ov
-        })
-        .collect()
+    })
 }
 
 /// Leave out overhangs that the model sits close beneath: the ceiling of a
@@ -140,9 +137,7 @@ pub fn skip_short_gaps(slices: &[LayerSlice], ov: Vec<Shapes>, t: &BeltTransform
         }
         false
     };
-    ov.into_par_iter()
-        .enumerate()
-        .map(|(i, o)| {
+    par::map_owned(ov, |i, o| {
             o.into_iter()
                 .filter(|sh| {
                     // samples about every millimetre round the outline
@@ -163,8 +158,7 @@ pub fn skip_short_gaps(slices: &[LayerSlice], ov: Vec<Shapes>, t: &BeltTransform
                     (n_short as f64) < pts.len() as f64 * 0.8
                 })
                 .collect()
-        })
-        .collect()
+    })
 }
 
 /// Combine automatic overhangs with painted enforcers and blockers.
@@ -178,9 +172,7 @@ pub fn apply_paint(
     auto: bool,
     w: f64,
 ) -> Vec<Shapes> {
-    ov.into_par_iter()
-        .enumerate()
-        .map(|(i, o)| {
+    par::map_owned(ov, |i, o| {
             let mut o = if auto { o } else { Vec::new() };
             if let Some(b) = block.get(i).filter(|b| !b.is_empty()) {
                 o = geom::difference(&o, &geom::offset(b, w));
@@ -190,8 +182,7 @@ pub fn apply_paint(
                 o = geom::union(&o, &e);
             }
             o
-        })
-        .collect()
+    })
 }
 
 fn layer_vshift(slices: &[LayerSlice], t: &BeltTransform, i: usize) -> f64 {
@@ -223,9 +214,9 @@ pub fn generate(all: &[LayerSlice], ov: &[Shapes], s: &Settings, t: &BeltTransfo
 /// Support plastic standing on the model itself rather than on the belt
 /// (inside a cavity, or on a lower surface of the part), mm³.
 pub fn volume_on_model(slices: &[LayerSlice], sup: &[SupportLayer], t: &BeltTransform, w: f64) -> f64 {
-    (1..slices.len().min(sup.len()))
-        .into_par_iter()
-        .map(|i| {
+    let count = slices.len().min(sup.len()).saturating_sub(1);
+    par::map_range(count, |k| {
+            let i = k + 1;
             let body = &sup[i].body;
             if body.is_empty() || slices[i - 1].shapes.is_empty() {
                 return 0.0;
@@ -233,8 +224,9 @@ pub fn volume_on_model(slices: &[LayerSlice], sup: &[SupportLayer], t: &BeltTran
             let up = geom::translate(&slices[i - 1].shapes, 0.0, t.normal_shift_dz(slices[i].z - slices[i - 1].z));
             let on = geom::intersection(body, &geom::offset(&up, w * 0.5));
             geom::shapes_area(&on) * slices[i].height
-        })
-        .sum()
+    })
+    .into_iter()
+    .sum()
 }
 
 /// X ranges where `shapes` come within `y` mm of the belt.
@@ -258,15 +250,12 @@ fn feet(slices: &[LayerSlice], sup: &[SupportLayer], s: &Settings) -> Vec<Shapes
     let high = w * 2.0;
     let gap = s.process.support_xy_gap;
     let clip = rect(0.0, 0.0, s.printer.bed_width, high);
-    let on_belt: Vec<Vec<(f64, f64)>> = sup
-        .par_iter()
-        .map(|l| {
+    let on_belt: Vec<Vec<(f64, f64)>> = par::map(sup, |_, l| {
             let mut v = belt_ranges(&l.body, w);
             v.extend(belt_ranges(&l.interface, w));
             v
-        })
-        .collect();
-    let part: Vec<Vec<(f64, f64)>> = slices.par_iter().map(|l| belt_ranges(&l.shapes, high + gap)).collect();
+    });
+    let part: Vec<Vec<(f64, f64)>> = par::map(slices, |_, l| belt_ranges(&l.shapes, high + gap));
     // Ranges of nearby layers, each widened to a disc of radius `r` on the belt.
     let grown = |v: &[Vec<(f64, f64)>], j: usize, r: f64, high: f64| -> Shapes {
         let z = slices[j].z;
@@ -292,9 +281,7 @@ fn feet(slices: &[LayerSlice], sup: &[SupportLayer], s: &Settings) -> Vec<Shapes
         }
         if out.is_empty() { out } else { geom::union_all(&[out]) }
     };
-    (0..sup.len())
-        .into_par_iter()
-        .map(|j| {
+    par::map_range(sup.len(), |j| {
             // One line high at the rim, two inside it, so the upper line
             // always lands on a lower one.
             let pad = geom::union(&grown(&on_belt, j, FOOT_REACH, w), &grown(&on_belt, j, FOOT_REACH - 0.8, high));
@@ -304,8 +291,7 @@ fn feet(slices: &[LayerSlice], sup: &[SupportLayer], s: &Settings) -> Vec<Shapes
             // Never under or against the part, along the belt either.
             let pad = geom::difference(&pad, &grown(&part, j, gap + slices[j].step, high));
             geom::opening(&geom::intersection(&pad, &clip), w * 0.4)
-        })
-        .collect()
+    })
 }
 
 fn generate_grid(slices: &[LayerSlice], ov: &[Shapes], s: &Settings, t: &BeltTransform) -> Vec<SupportLayer> {
@@ -318,7 +304,7 @@ fn generate_grid(slices: &[LayerSlice], ov: &[Shapes], s: &Settings, t: &BeltTra
     // Propagate downward (towards the start of the print). Only the carried
     // column depends on the layer before; the side gap and the clean-up of
     // what gets printed are done for all layers in parallel afterwards.
-    let contact: Vec<Shapes> = (0..n).into_par_iter().map(|i| contact_zone(slices, ov, t, i, m_contact, w)).collect();
+    let contact: Vec<Shapes> = par::map_range(n, |i| contact_zone(slices, ov, t, i, m_contact, w));
     let mut column: Vec<Shapes> = vec![Vec::new(); n];
     let mut carry: Shapes = Vec::new();
     for i in (0..n).rev() {
@@ -345,10 +331,7 @@ fn generate_grid(slices: &[LayerSlice], ov: &[Shapes], s: &Settings, t: &BeltTra
         carry = geom::simplify_shapes(&carry, 0.02);
         column[i] = here;
     }
-    let support: Vec<Shapes> = column
-        .into_par_iter()
-        .enumerate()
-        .map(|(i, here)| {
+    let support: Vec<Shapes> = par::map_owned(column, |i, here| {
             if here.is_empty() {
                 return Vec::new();
             }
@@ -360,8 +343,7 @@ fn generate_grid(slices: &[LayerSlice], ov: &[Shapes], s: &Settings, t: &BeltTra
                 .into_iter()
                 .filter(|sh| geom::shapes_area(&vec![sh.clone()]) >= p.support_min_area)
                 .collect()
-        })
-        .collect();
+    });
     split_interface(slices, ov, support, s, t)
 }
 
@@ -429,9 +411,7 @@ fn split_interface(
     let n = slices.len();
     let p = &s.process;
     let m = p.support_interface_layers as usize;
-    (0..n)
-        .into_par_iter()
-        .map(|i| {
+    par::map_range(n, |i| {
             if support[i].is_empty() || m == 0 {
                 return SupportLayer { body: support[i].clone(), ..Default::default() };
             }
@@ -439,8 +419,7 @@ fn split_interface(
             let interface = geom::intersection(&support[i], &geom::offset(&near, p.line_width * 0.5));
             let body = geom::difference(&support[i], &interface);
             SupportLayer { body, interface, ..Default::default() }
-        })
-        .collect()
+    })
 }
 
 mod tree;

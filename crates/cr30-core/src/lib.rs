@@ -1,6 +1,7 @@
 //! CR30 Slicer core: a fast, belt-native slicer for the Creality CR-30.
 
 mod deflate;
+mod par;
 pub mod belt;
 pub mod brim;
 pub mod calibration;

@@ -17,6 +17,7 @@
 //! further from it. All leaning is limited by that angle.
 
 use super::*;
+use crate::par;
 use crate::geom::{EdgeGrid, HashMap, Point};
 
 /// World position: across the belt, along the belt, height.
@@ -269,10 +270,7 @@ fn plan(tips: Vec<(P3, P3)>, model: &Model, s: &Settings, r_tip: f64, r_max: f64
         //    neighbour it can still reach before the belt
         let h_up = h + LEVEL;
         let cells = node_cells(&nodes, MERGE_REACH);
-        let moved: Vec<Option<Node>> = nodes
-            .par_iter()
-            .enumerate()
-            .map(|(i, nd)| {
+        let move_one = |i: usize, nd: &Node| -> Option<Node> {
                 let mut best: Option<(f64, Point)> = None;
                 for o in near(&cells, nd.p, MERGE_REACH) {
                     let d = geom::dist(nd.p, nodes[o].p);
@@ -308,8 +306,13 @@ fn plan(tips: Vec<(P3, P3)>, model: &Model, s: &Settings, r_tip: f64, r_max: f64
                     }
                 }
                 found.map(|(_, m)| Node { p: at(m), r, ..*nd })
-            })
-            .collect();
+        };
+        // Starting threads costs more than moving a handful of branches.
+        let moved: Vec<Option<Node>> = if nodes.len() < 64 {
+            nodes.iter().enumerate().map(|(i, nd)| move_one(i, nd)).collect()
+        } else {
+            par::map(&nodes, move_one)
+        };
         for (nd, m) in nodes.iter().zip(&moved) {
             let a = [nd.p[0], nd.p[1], h_up];
             match m {
@@ -405,9 +408,7 @@ fn cut(rods: &[Rod], slices: &[LayerSlice], t: &BeltTransform) -> Vec<Vec<Vec<Po
     // balls at its ends), so each layer cuts it in one convex outline: the
     // hull of the circles the balls along it leave in that layer. The flare at
     // the belt bends the radius, so rods are split where it starts.
-    let found: Vec<Vec<(usize, Vec<Point>)>> = rods
-        .par_iter()
-        .map(|rod| {
+    let found: Vec<Vec<(usize, Vec<Point>)>> = par::map(rods, |_, rod| {
             let mut pieces = vec![(rod.a, rod.ra, rod.b, rod.rb)];
             let (za, zb) = (rod.a[2], rod.b[2]);
             if (za - FLARE_HEIGHT) * (zb - FLARE_HEIGHT) < 0.0 {
@@ -445,8 +446,7 @@ fn cut(rods: &[Rod], slices: &[LayerSlice], t: &BeltTransform) -> Vec<Vec<Vec<Po
                 out.extend(per_layer.into_iter().map(|(i, pts)| (i, geom::convex_hull(&pts))).filter(|(_, h)| h.len() >= 3));
             }
             out
-        })
-        .collect();
+    });
     let mut by_layer: Vec<Vec<Vec<Point>>> = vec![Vec::new(); slices.len()];
     for (i, c) in found.into_iter().flatten() {
         by_layer[i].push(c);
@@ -471,9 +471,7 @@ pub(super) fn generate(all: &[LayerSlice], ov: &[Shapes], s: &Settings, t: &Belt
     let m_roof = p.support_interface_layers as usize;
 
     // Dense roof right under the overhangs, and what may not be printed.
-    let (roof, keep): (Vec<Shapes>, Vec<Shapes>) = (0..n)
-        .into_par_iter()
-        .map(|i| {
+    let (roof, keep): (Vec<Shapes>, Vec<Shapes>) = par::map_range(n, |i| {
             let contact = if m_roof > 0 { contact_zone(all, ov, t, i, m_roof, w) } else { Vec::new() };
             let keep = if all[i].shapes.is_empty() {
                 Vec::new()
@@ -486,21 +484,20 @@ pub(super) fn generate(all: &[LayerSlice], ov: &[Shapes], s: &Settings, t: &Belt
                 geom::opening(&geom::intersection(&geom::difference(&contact, &keep), &clip), w * 0.3)
             };
             (roof, keep)
-        })
-        .unzip();
+    })
+    .into_iter()
+    .unzip();
 
     let model = Model {
         slices: all,
-        grids: all.par_iter().map(|l| (!l.shapes.is_empty()).then(|| EdgeGrid::new(&l.shapes, 2.0))).collect(),
+        grids: par::map(all, |_, l| (!l.shapes.is_empty()).then(|| EdgeGrid::new(&l.shapes, 2.0))),
         t,
     };
     // Specks smaller than the minimum support area get no branch.
     let big = |sh: &Shapes| -> Shapes {
         sh.iter().filter(|x| geom::shapes_area(&vec![(*x).clone()]) >= p.support_min_area).cloned().collect()
     };
-    let wanted: Vec<Vec<(P3, Option<P3>, f64)>> = (0..n)
-        .into_par_iter()
-        .map(|i| {
+    let wanted: Vec<Vec<(P3, Option<P3>, f64)>> = par::map_range(n, |i| {
             // Where a roof starts, or runs ahead faster than a line can lean
             // on the strip before it, it only bridges from tip to tip: there
             // the tips stand closer.
@@ -523,8 +520,7 @@ pub(super) fn generate(all: &[LayerSlice], ov: &[Shapes], s: &Settings, t: &Belt
                     (top, clear_start(&model, top, r_tip, gap), a)
                 })
                 .collect()
-        })
-        .collect();
+    });
     // In print order, so the leading edge of an overhang gets its tips first.
     let mut spread = Spread::new(apart);
     let tips: Vec<(P3, P3)> =
@@ -533,18 +529,14 @@ pub(super) fn generate(all: &[LayerSlice], ov: &[Shapes], s: &Settings, t: &Belt
         return roof.into_iter().map(|interface| SupportLayer { interface, ..Default::default() }).collect();
     }
     let rods = plan(tips, &model, s, r_tip, r_max);
-    let rough: Vec<Shapes> = cut(&rods, all, t)
-        .into_par_iter()
-        .enumerate()
-        .map(|(i, c)| {
+    let rough: Vec<Shapes> = par::map_owned(cut(&rods, all, t), |i, c| {
             if c.is_empty() {
                 return Vec::new();
             }
             let b = geom::from_contours(&c);
             let b = geom::difference(&geom::intersection(&b, &clip), &keep[i]);
             geom::simplify_shapes(&geom::opening(&geom::difference(&b, &roof[i]), w * 0.4), 0.02)
-        })
-        .collect();
+    });
 
     // In print order: keep only what rests on the layer below or the belt.
     let creep = MAX_CREEP.to_radians().tan();

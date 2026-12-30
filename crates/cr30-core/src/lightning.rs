@@ -7,10 +7,10 @@
 //! and grows new branches to every point of a skin that would otherwise
 //! rest on air. Branches end on the walls.
 
+use crate::par;
 use crate::belt::BeltTransform;
 use crate::geom::{self, dist, EdgeGrid, Point, Shapes};
 use crate::layers::{layer_regions, ObjectLayers};
-use rayon::prelude::*;
 
 #[derive(Clone, Copy)]
 struct Node {
@@ -145,9 +145,7 @@ pub fn generate(obj: &ObjectLayers, t: &BeltTransform) -> Vec<Vec<Vec<Point>>> {
     let walls = p.outer_wall_width + (p.wall_count.max(1) as f64 - 1.0) * w;
     let spacing = crate::infill::spacing_for(p.infill_density.max(0.02), w);
     // Per layer: where infill goes, and where skins need holding up.
-    let regions: Vec<(Shapes, Shapes)> = (0..n)
-        .into_par_iter()
-        .map(|i| {
+    let regions: Vec<(Shapes, Shapes)> = par::map_range(n, |i| {
             if obj.slices[i].shapes.is_empty() {
                 return (Vec::new(), Vec::new());
             }
@@ -156,8 +154,7 @@ pub fn generate(obj: &ObjectLayers, t: &BeltTransform) -> Vec<Vec<Vec<Point>>> {
             let solid = geom::opening(&geom::difference(&interior, &r.cover), w * 0.4);
             let sparse = geom::difference(&interior, &geom::offset(&solid, w));
             (sparse, solid)
-        })
-        .collect();
+    });
 
     let mut out = vec![Vec::new(); n];
     let mut forest = Forest { nodes: Vec::new() };

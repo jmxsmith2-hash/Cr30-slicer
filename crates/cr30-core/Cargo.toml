@@ -5,6 +5,5 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-rayon = "1.12"
 serde = { version = "1", features = ["derive"] }
 toml = "1.2"
